@@ -516,7 +516,7 @@ export default {
       return serveStatic(url.origin + '/detail.html', env);
     }
     // 产业地图/产业详情/文章页/聪明钱报告/宏观
-    const pageMap = { '/industries': '/industries.html', '/articles': '/articles.html', '/smart-money': '/smart-money.html', '/macro': '/macro.html' };
+    const pageMap = { '/industries': '/industries.html', '/articles': '/articles.html', '/smart-money': '/smart-money.html', '/macro': '/macro.html', '/qoq': '/qoq.html' };
     const industryPage = p.match(/^\/industry\/([^\/]+)$/);
     if (industryPage) {
       const ind = await env.DB.prepare('SELECT id FROM industries WHERE id = ?').bind(decodeURIComponent(industryPage[1])).first();
