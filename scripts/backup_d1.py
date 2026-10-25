@@ -75,7 +75,19 @@ def fetch_table(db, t):
 
 
 def content_hash(rows):
-    encoded = sorted(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(',', ':')) for r in rows)
+    def norm(v):
+        # D1 动态类型可能返回 int（如 REAL 列存了 45），本地 SQLite REAL 亲和性恢复为 45.0；
+        # 数值统一转 float 消除 int/float 表示差异（bool 是 int 子类需排除）。2026-10-25 首次全量备份实测发现。
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return float(v)
+        return v
+    def norm_row(r):
+        if isinstance(r, dict):
+            return {k: norm(val) for k, val in r.items()}
+        return [norm(x) for x in r]
+    encoded = sorted(json.dumps(norm_row(r), ensure_ascii=False, sort_keys=True, separators=(',', ':')) for r in rows)
     return hashlib.sha256(json.dumps(encoded, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
