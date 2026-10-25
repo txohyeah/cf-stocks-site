@@ -92,9 +92,12 @@ def project_bindings():
     return d['result'].get('deployment_configs', {}).get('production', {}).get('d1_databases')
 
 
-def execute_sql(db, sql):
+def execute_sql(db, sql, params=None):
     """执行单条 SQL，返回 (success, rows, meta, errors)；rows 为查询结果行列表（INSERT/UPDATE 为空）。"""
-    d = call('POST', f'/accounts/{ACCOUNT_ID}/d1/database/{db["uuid"]}/query', {'sql': sql})
+    body = {'sql': sql}
+    if params is not None:
+        body['params'] = list(params)
+    d = call('POST', f'/accounts/{ACCOUNT_ID}/d1/database/{db["uuid"]}/query', body)
     if not d.get('success'):
         return False, None, None, d.get('errors')
     res = d.get('result', [{}])[0]

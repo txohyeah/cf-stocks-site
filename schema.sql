@@ -6,7 +6,7 @@
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT UNIQUE NOT NULL,
-  passphrase_hash TEXT NOT NULL,          -- pbkdf2$iter$salt_b64$hash_b64
+  password_hash TEXT NOT NULL,          -- pbkdf2$iter$salt_b64$hash_b64
   role TEXT NOT NULL DEFAULT 'guest',     -- admin | guest
   active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
@@ -263,3 +263,13 @@ CREATE TABLE IF NOT EXISTS macro_conditions (
   sort_order INTEGER DEFAULT 0,
   updated_at TEXT
 );
+
+-- 登录预占计数：毫秒时间戳，首次尝试起一小时窗口。
+CREATE TABLE IF NOT EXISTS login_rate_limits (
+  ip TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0 AND attempts <= 8),
+  window_start INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_industry_lines_line_id ON industry_lines(line_id);

@@ -40,6 +40,9 @@ let activeCat = '';
 let activeLine = '';
 let activeInd = '';
 let q = '';
+let searchTimer;
+let loadController;
+let loadVersion = 0;
 
 async function me() {
   try {
@@ -73,11 +76,17 @@ async function loadIndustries() {
 }
 
 async function load() {
+  const version = ++loadVersion;
+  if (loadController) loadController.abort();
+  const controller = loadController = new AbortController();
+  const signal = controller.signal;
+  try {
   // 首次加载时拉一次全量列表作为标签计数基准（不随筛选变化）
   if (!allStocks.length) {
-    const r0 = await fetch('/api/stocks');
+    const r0 = await fetch('/api/stocks', {signal});
     const d0 = await r0.json();
     if (!d0.ok) { location.href = '/login'; return; }
+    if (signal.aborted || version !== loadVersion) return;
     allStocks = d0.stocks;
   }
   const params = new URLSearchParams();
@@ -86,15 +95,19 @@ async function load() {
   if (activeCat === 'explosion' || activeLine) params.set('lineCat', activeCat === 'explosion' ? 'explosion' : activeLine);
   if (activeInd) params.set('industry', activeInd);
   if (q) params.set('q', q);
-  const r = await fetch('/api/stocks?' + params.toString());
+  const r = await fetch('/api/stocks?' + params.toString(), {signal});
   const d = await r.json();
   if (!d.ok) { location.href = '/login'; return; }
+  if (signal.aborted || version !== loadVersion) return;
   stocks = d.stocks;
   // 🎯 底线定价是「位置标签」（存在 tags 里），后端没有对应 category，故前端筛
   if (activeCat === 'bottom') stocks = stocks.filter(s => fmtTags(s.tags).includes(BOTTOM_TAG));
   renderTabs();
   renderLineFilter();
   renderCards();
+  } catch (error) {
+    if (error.name !== 'AbortError') console.error('加载标的失败', error);
+  }
 }
 
 function renderTabs() {
@@ -214,7 +227,10 @@ const STAGE_LABEL = { boom: '爆发', grow: '成长', seed: '萌芽', mature: '�
 
 document.getElementById('search').addEventListener('input', (e) => {
   q = e.target.value.trim();
-  load();
+  clearTimeout(searchTimer);
+  ++loadVersion;
+  if (loadController) loadController.abort();
+  searchTimer = setTimeout(load, 300);
 });
 document.getElementById('ind-select').addEventListener('change', (e) => {
   activeInd = e.target.value;

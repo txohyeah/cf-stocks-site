@@ -18,7 +18,7 @@ async function me() {
 }
 
 async function load() {
-  const r = await fetch('/api/industries');
+  const r = await fetch('/api/industries/overview');
   const d = await r.json();
   if (!d.ok) { location.href = '/login'; return; }
   const inds = d.industries || [];
@@ -34,29 +34,12 @@ async function load() {
       <div class="ind-card-grid">${list.map(x => `
         <a class="ind-card" href="/industry/${encodeURIComponent(x.id)}">
           <div class="ic-top"><b>${esc(x.name)}</b><span class="badge stage-${esc(x.stage)}">${STAGE_LABEL[x.stage] || esc(x.stage)}</span></div>
-          <div class="ic-members">${esc(x.memberNames || '')}</div>
+          <div class="ic-members">${esc((x.members || []).map(m => m.name + '·' + m.code).join('  '))}</div>
           <p class="ic-summary">${esc(x.summary || '')}</p>
         </a>`).join('')}</div></div>`;
   }
   wrap.innerHTML = html;
 
-  // 拉成分股名（一次 API 太重，直接调 /api/industry 逐个太慢——用汇总接口）
-  await enrichMembers(inds);
-}
-
-/* 逐个产业拿成分股（48 次 API 可接受，业界页面加载后异步填充） */
-async function enrichMembers(inds) {
-  for (const x of inds) {
-    try {
-      const r = await fetch('/api/industry/' + encodeURIComponent(x.id));
-      const d = await r.json();
-      if (!d.ok) continue;
-      const members = d.members || [];
-      if (!members.length) continue;
-      const card = document.querySelector(`a.ind-card[href="/industry/${CSS.escape(x.id)}"] .ic-members`);
-      if (card) card.textContent = members.map(m => m.name + '·' + (POS_LABEL[m.position] || m.position || '')).join('  ');
-    } catch (e) { /* 忽略，保持空 */ }
-  }
 }
 
 document.getElementById('logout-btn').addEventListener('click', async () => {

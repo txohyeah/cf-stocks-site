@@ -25,7 +25,7 @@ function tocHtml(toc) {
   const items = toc.filter(t => t.level === 2 || t.level === 3);
   if (items.length < 3) return '';
   return '<nav class="ar-toc"><div class="ar-toc-title">目录</div>' + items.map(t =>
-    `<a class="ar-toc-lv${t.level}" href="#${t.id}">${t.text}</a>`).join('') + '</nav>';
+    `<a class="ar-toc-lv${t.level}" href="#${esc(t.id)}">${esc(t.text)}</a>`).join('') + '</nav>';
 }
 
 /* 极简 Markdown → HTML（标题/粗体/斜体/列表/表格/代码/引用/链接/段落） */

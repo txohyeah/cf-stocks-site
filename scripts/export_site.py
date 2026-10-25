@@ -22,7 +22,7 @@
      **全表清空** —— 跑一次会把站上所有模块内容（含站内手工维护的）全删掉，
      只有脚本会重建的 finance 模块能活下来。
 现在：
-  - 默认**两级比对**：先用指纹筛出"可能变了"的股票（一次 GROUP BY，省得全表逐行拉），
+  - 默认**两级比对**：产业线/规则/模块使用排序后的规范化内容 SHA256；PE 使用预筛指纹，
     再对这批股票逐行比对（fetch_d1_pe），只写 D1 缺的、值不同的行。
     pe_history 用 (行数, 最新交易日, PE 求和取 2 位小数) 做指纹（抓得住变化、不吃浮点噪声）。
   - DELETE 一律带 WHERE 且只针对该股票；pe_history 干脆不删，改 UPSERT
@@ -33,6 +33,7 @@
     25,992 额度。估算请用 INSERT×2 + DELETE×1，别按行数直接算。
 ======================================================================
 """
+import hashlib
 import argparse
 import json
 import os
@@ -77,6 +78,32 @@ def load_industries():
         return json.load(f)
 
 
+CONTENT_COLUMNS = {
+    'industry_lines': ['line_id', 'position', 'weight', 'lineCat', 'segment', 'note', 'sort_order'],
+    'tracking_rules': ['dimension', 'indicator', 'red', 'yellow', 'green', 'sort_order'],
+}
+
+
+def normalize_json(value):
+    try:
+        return json.loads(value)
+    except (ValueError, TypeError):
+        return value
+
+
+def content_hash(rows):
+    """字段顺序固定、行排序、JSON 对象键排序；重复行也参与 SHA256。"""
+    dumps = sorted(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(',', ':')) for row in rows)
+    return hashlib.sha256(json.dumps(dumps, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def values_hash(rows):
+    # 从本脚本生成的 VALUES 解析实际值，与 D1 返回值使用完全相同的规范化口径。
+    with sqlite3.connect(':memory:') as con:
+        values = [list(con.execute('SELECT ' + row.strip()[1:-1]).fetchone())[1:] for row in rows]
+    return content_hash(values)
+
+
 # ---------------------------------------------------------------- D1 现状指纹
 def d1_state(db):
     """读 D1 每只股票的现状指纹，用于"只写变化"。返回 {表名: {code: 指纹元组}}。
@@ -96,14 +123,30 @@ def d1_state(db):
          "FROM pe_history GROUP BY stock_code")
     grab('tracking_data',
          "SELECT stock_code, COUNT(*) n, MAX(as_of) mx FROM tracking_data GROUP BY stock_code")
-    grab('industry_lines',
-         "SELECT stock_code, COUNT(*) n FROM industry_lines GROUP BY stock_code")
-    grab('tracking_rules',
-         "SELECT stock_code, COUNT(*) n FROM tracking_rules GROUP BY stock_code")
-    grab('finance',
-         "SELECT sm.stock_code, COUNT(b.id) n, COALESCE(SUM(LENGTH(b.data_json)), 0) L "
-         "FROM stock_modules sm LEFT JOIN module_blocks b ON b.module_id = sm.id "
-         "WHERE sm.module_key = 'finance' GROUP BY sm.stock_code")
+    for key, cols in CONTENT_COLUMNS.items():
+        ok, rows, _meta, err = execute_sql(db, f"SELECT stock_code, {', '.join(cols)} FROM {key}")
+        if not ok:
+            raise SystemExit(f'{key} 内容读取失败: {err}')
+        grouped = {}
+        for row in rows:
+            grouped.setdefault(row['stock_code'], []).append([row[c] for c in cols])
+        state[key] = {code: content_hash(values) for code, values in grouped.items()}
+    ok, rows, _meta, err = execute_sql(db,
+        "SELECT sm.id, sm.stock_code, sm.module_key, sm.title, sm.template_key, sm.sort_order, sm.visible, "
+        "b.id AS block_id, b.block_type, b.data_json, b.sort_order AS block_order "
+        "FROM stock_modules sm LEFT JOIN module_blocks b ON b.module_id = sm.id WHERE sm.module_key = 'finance'")
+    if not ok:
+        raise SystemExit(f'finance 内容读取失败: {err}')
+    grouped, seen = {}, set()
+    for r in rows:
+        values = grouped.setdefault(r['stock_code'], [])
+        module = [r[c] for c in ('module_key', 'title', 'template_key', 'sort_order', 'visible')]
+        if r['id'] not in seen:
+            values.append(['module', *module])
+            seen.add(r['id'])
+        if r['block_id'] is not None:
+            values.append(['block', *module, r['block_type'], normalize_json(r['data_json']), r['block_order']])
+    state['finance'] = {code: content_hash(values) for code, values in grouped.items()}
     return state
 
 
@@ -111,7 +154,7 @@ def pick(built, d1fp, full):
     """筛出「本地指纹 ≠ D1 指纹」的股票。built: {code: (指纹, [行字符串])}"""
     if full:
         return {c: v for c, v in built.items()}
-    return {c: v for c, v in built.items() if d1fp.get(c) != v[0]}
+    return {c: v for c, v in built.items() if d1fp.get(c, content_hash([])) != v[0]}
 
 
 # ---------------------------------------------------------------- 各表构建（返回 {code: (指纹, 行)}）
@@ -124,8 +167,7 @@ def build_industry_lines():
                 f"('{q(code)}', '{q(r.get('id', ''))}', '{q(r.get('position', ''))}', "
                 f"'{q(r.get('weight', ''))}', '{q(r.get('lineCat', ''))}', "
                 f"'{q(r.get('segment', ''))}', '{q(r.get('note', ''))}', {i})")
-        if rows:
-            out[code] = ((len(rows),), rows)
+        out[code] = (values_hash(rows), rows)
     return out
 
 
@@ -148,8 +190,7 @@ def build_tracking_rules():
                     f"('{q(code)}', '{q(key)}', '{q(key)}', '{q(rule.get('red', ''))}', "
                     f"'{q(rule.get('yellow', ''))}', '{q(rule.get('green', ''))}', {order})")
             order += 1
-        if rows:
-            out[code] = ((len(rows),), rows)
+        out[code] = (values_hash(rows), rows)
     return out
 
 
@@ -265,10 +306,10 @@ def build_tracking_data(per):
 def build_finance_modules(cur):
     """关键财务数据模块：归母净利/EPS/ROE/营收/经营现金流 × 4 期
 
-    指纹 = (块数=1, data_json 长度)，与 d1_state 的 finance 指纹口径一致。
+    指纹 = 模块元数据及规范化内容的 SHA256，与 d1_state 使用同一口径。
     返回 {code: (指纹, stock_modules 行, module_blocks 行)}
     """
-    out = {}
+    out = {s['code']: (content_hash([]), '', '') for s in load_stocks() if s['code'] not in FIN_SKIP}
     placeholders = ','.join('?' * len(FIN_PERIODS))
     for s in load_stocks():
         code = s['code']
@@ -308,7 +349,9 @@ def build_finance_modules(cur):
         mb = ("INSERT INTO module_blocks (module_id, block_type, data_json, sort_order) "
               f"SELECT id, 'table', '{q(data)}', 0 FROM stock_modules "
               f"WHERE stock_code = '{q(code)}' AND module_key = 'finance';")
-        out[code] = ((1, len(data)), sm, mb)
+        module = ['finance', '关键财务数据', 'finance', 1, 1]
+        fp = content_hash([['module', *module], ['block', *module, 'table', normalize_json(data), 0]])
+        out[code] = (fp, sm, mb)
     return out
 
 
@@ -406,9 +449,11 @@ def main():
                       f"(SELECT id FROM stock_modules WHERE stock_code = '{q(code)}' AND module_key = 'finance');")
             st.append("DELETE FROM stock_modules WHERE stock_code = "
                       f"'{q(code)}' AND module_key = 'finance';")
-            st.append(s[code][1])
-            st.append(s[code][2])
-            fi += 2; fd += 2
+            if s[code][1]:
+                st.append(s[code][1])
+                st.append(s[code][2])
+                fi += 2
+            fd += 2
         parts += [''] + st
         stats.append(('财务模块', len(s), len(fin), fi, fd))
         total_ins += fi; total_del += fd

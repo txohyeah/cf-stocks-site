@@ -6,9 +6,11 @@
   python3 scripts/backup_d1.py --keep 5   # 指定保留份数
 
 验证逻辑：
-  1) INSERT 条数统计 == D1 线上行数（必须通过，否则不删旧备份）
-  2) 恢复演练：用 schema.sql 建内存库 + 导入备份 SQL（尽力而为，失败仅警告）
+  1) 导出源表结构及数据，支持改造前数据库备份
+  2) 内存恢复后逐表规范化内容 SHA256 必须一致；失败终止、不轮换
 """
+import hashlib
+import json
 import os
 import sys
 import glob
@@ -19,13 +21,13 @@ import sqlite3
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cf_d1 import execute_sql, find_db
 
-# 全部 19 张表
+# 业务表清单（含登录限流表）
 # ⚠️ 2026-09-16 补：原来漏了 6 张 macro_* 表。其中 macro_notes 是模型/人工写的
 #    解读笔记 + 「当前宏观定性」历史，**丢了不可再生**（macro_calendar / macro_series /
 #    macro_daily 还能从 stock-analytics sqlite 重灌，但笔记和人工定性不能）。
 #    新增表时必须同步加到这里，否则备份静默漏表（本脚本不会报错）。
 TABLES = [
-    'users', 'sessions', 'articles', 'stocks', 'industries',
+    'login_rate_limits', 'users', 'sessions', 'articles', 'stocks', 'industries',
     'industry_lines', 'stock_modules', 'module_blocks',
     'tracking_rules', 'tracking_data', 'catalysts', 'pe_history',
     'risk_checks',
@@ -35,7 +37,6 @@ TABLES = [
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # projects/stocks-site
 BACKUP_DIR = os.path.join(ROOT, 'data', 'backup')
-SCHEMA_PATH = os.path.join(ROOT, 'schema.sql')
 
 
 def esc(v):
@@ -73,44 +74,53 @@ def fetch_table(db, t):
     return cols, rows
 
 
-def write_sql(path, db):
-    """导出全表为 INSERT SQL，返回 {表: 行数}。"""
-    counts = {}
+def content_hash(rows):
+    encoded = sorted(json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(',', ':')) for r in rows)
+    return hashlib.sha256(json.dumps(encoded, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def write_sql(path, db, tables=None):
+    """保存源库 DDL（兼容迁移前旧列名），返回每张表的行数及内容哈希。"""
+    snapshots = {}
     lines = [f"-- D1 full backup {datetime.datetime.now().isoformat()}"]
-    for t in TABLES:
+    ok, definitions, _meta, err = execute_sql(db,
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type DESC, name")
+    if not ok:
+        raise RuntimeError(f'读取源库表结构失败: {err}')
+    tables = TABLES if tables is None else tables
+    for t in tables:
+        ddl = next((r['sql'] for r in definitions if r['type'] == 'table' and r['name'] == t), None)
+        if not ddl:
+            raise RuntimeError(f'缺少源表结构: {t}')
+        lines.append(ddl.rstrip(';') + ';')
         cols, rows = fetch_table(db, t)
-        counts[t] = len(rows)
+        snapshots[t] = {'count': len(rows), 'sha256': content_hash(rows)}
         lines.append(f"-- table {t} ({len(rows)} rows)")
         for r in rows:
             vals = ', '.join(esc(r.get(c)) for c in cols)
-            lines.append(f"INSERT INTO {t} ({', '.join(cols)}) VALUES ({vals});")
-    with open(path, 'w') as f:
+            quoted_cols = ', '.join('"' + c.replace('"', '""') + '"' for c in cols)
+            lines.append(f'INSERT INTO "{t}" ({quoted_cols}) VALUES ({vals});')
+    for r in definitions:
+        if r['type'] == 'index' and r['tbl_name'] in tables:
+            lines.append(r['sql'].rstrip(';') + ';')
+    # 独占创建，即使时钟/名称碰撞也不覆盖已有备份。
+    with open(path, 'x', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
-    return counts
+    return snapshots
 
 
-def count_inserts(path):
-    """统计备份 SQL 中每张表的 INSERT 条数（不依赖 schema，可靠）。"""
-    counts = {}
-    with open(path) as f:
-        for line in f:
-            if line.startswith('INSERT INTO '):
-                t = line.split()[2].split('(')[0]
-                counts[t] = counts.get(t, 0) + 1
-    return counts
-
-
-def restore_check(path):
-    """恢复演练：schema.sql 建内存库 + 导入备份 SQL。返回 (ok, msg)。"""
+def restore_check(path, expected):
+    """从备份自带源 DDL 恢复，再比较全部字段及全部行（含重复行）。"""
     try:
-        conn = sqlite3.connect(':memory:')
-        cur = conn.cursor()
-        with open(SCHEMA_PATH) as f:
-            cur.executescript(f.read())
-        with open(path) as f:
-            cur.executescript(f.read())
-        conn.close()
-        return True, '恢复演练通过（schema.sql 建库 + 导入成功）'
+        with sqlite3.connect(':memory:') as conn:
+            conn.row_factory = sqlite3.Row
+            with open(path, encoding='utf-8') as f:
+                conn.executescript(f.read())
+            for t, snapshot in expected.items():
+                rows = [dict(r) for r in conn.execute(f'SELECT * FROM "{t}"')]
+                if len(rows) != snapshot['count'] or content_hash(rows) != snapshot['sha256']:
+                    return False, f'恢复内容校验失败: {t}'
+        return True, '恢复演练通过：源表结构及逐表内容 SHA256 一致'
     except Exception as e:
         return False, f'恢复演练失败: {e}'
 
@@ -131,13 +141,15 @@ def main():
     ap.add_argument('--keep', type=int, default=3, help='滚动保留份数（默认 3）')
     args = ap.parse_args()
 
+    if args.keep < 1:
+        ap.error('--keep 必须 >= 1')
     os.makedirs(BACKUP_DIR, exist_ok=True)
     db = find_db()
 
     # 0. 防漏表守卫：业务表必须全部在 TABLES 里，漏了就拒绝备份（宁可报警不可静默漏）
     cov, cerr = check_coverage(db)
     if cerr:
-        print(f"[WARN] 防漏表检查跳过：{cerr}")
+        raise SystemExit(f"[FAIL] 防漏表检查失败，保留全部旧备份：{cerr}")
     else:
         missing, extra = cov
         if missing:
@@ -146,29 +158,23 @@ def main():
             sys.exit(1)
         if extra:
             print(f"[WARN] 清单里的这些表在 D1 上不存在（可能已改名/删除）: {extra}")
-        print(f"[OK] 表覆盖检查通过：{len(TABLES)} 张表全部存在")
+        print(f"[OK] 表覆盖检查通过：{len(TABLES) - len(extra)} 张现有业务表全部纳入备份")
 
     # 1. 导出
-    today = datetime.datetime.now().strftime('%Y%m%d')
+    today = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     path = os.path.join(BACKUP_DIR, f'd1_full_{today}.sql')
-    counts = write_sql(path, db)
+    snapshots = write_sql(path, db, [t for t in TABLES if t not in extra])
+    counts = {t: v['count'] for t, v in snapshots.items()}
     total = sum(counts.values())
     print(f"[OK] 导出完成: {path}（{total} 行）")
     for t, n in counts.items():
         print(f"  {t}: {n} 行")
 
-    # 2. 验证：INSERT 条数 == D1 行数
-    inserts = count_inserts(path)
-    mismatches = [t for t in counts if inserts.get(t, 0) != counts[t]]
-    if mismatches:
-        print(f"[FAIL] 验证失败，INSERT 条数与 D1 不一致: {mismatches}")
-        print("[WARN] 保留全部旧备份，请人工检查")
-        sys.exit(1)
-    print(f"[OK] 验证通过：{len(counts)} 张表 INSERT 条数全部一致")
-
-    # 3. 恢复演练（尽力而为）
-    ok, msg = restore_check(path)
-    print(f"[{'OK' if ok else 'WARN'}] {msg}")
+    # 2. 必须通过真实内容恢复校验才允许轮换。
+    ok, msg = restore_check(path, snapshots)
+    print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+    if not ok:
+        raise SystemExit('保留本次备份及全部旧备份，未执行轮换')
 
     # 4. 滚动保留
     removed = rotate(args.keep)

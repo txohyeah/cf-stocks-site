@@ -1,6 +1,6 @@
 // stocks 站点 — 全站口令门禁 + D1 数据网关
 // 权限模型：无匿名。未登录访问任何页面 → 302 跳 /login；API 未登录 → 401。
-//   游客(guest)：管理员创建的口令身份，登录后可看全部内容
+//   游客(guest)：管理员创建的用户名和密码，登录后可看全部内容
 //   管理员(admin)：唯一内置，可在 /admin.html 维护游客（增删/重置口令/启停）
 // 口令哈希：PBKDF2-SHA256，存 pbkdf2$iter$salt_b64$hash_b64
 // 会话：token 存 D1 sessions 表，HttpOnly Cookie，30 天
@@ -37,6 +37,15 @@ function addDays(days) {
   return d.toISOString();
 }
 function clean(s) { return (s || '').replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c])); }
+
+class InputError extends Error {}
+async function stringBody(request, fields) {
+  let body;
+  try { body = await request.json(); } catch { throw new InputError('请求必须是 JSON 对象'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new InputError('请求必须是 JSON 对象');
+  for (const key of fields) if (typeof body[key] !== 'string') throw new InputError(key + ' 必须是 string');
+  return body;
+}
 
 // ---------- passphrase ----------
 async function deriveBytes(passphrase, saltB64, iter, keylen) {
@@ -91,15 +100,56 @@ function cookieFor(token) {
 function clearCookieFor() {
   return `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0`;
 }
+// HTML 源不在本轮修改范围，登录和管理文案在响应层更新。
+const LOGIN_FORM = `<form id="login-form">
+<label>用户名<input id="username" type="text" autocomplete="username" required autofocus></label>
+<label>密码<input id="password" type="password" autocomplete="current-password" required></label>
+<p id="login-msg" class="login-msg" aria-live="polite"></p><button type="submit">登录</button></form>
+<p class="login-hint">初始用户名和密码由管理员分配。</p>
+<script>
+document.getElementById('login-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const msg = document.getElementById('login-msg');
+  try {
+    const r = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({username:document.getElementById('username').value, password:document.getElementById('password').value})});
+    const d = await r.json();
+    if (r.ok && d.ok) { location.href = d.role === 'admin' ? '/admin' : '/'; return; }
+    msg.textContent = (d.error || '登录失败') + (Number.isInteger(d.remaining) ? '；剩余 ' + d.remaining + ' 次' : '')
+      + (d.unlock_at ? '；解锁时间：' + new Date(d.unlock_at).toLocaleString() : '');
+  } catch (err) { msg.textContent = '网络错误，请重试'; }
+});
+</script>`;
 async function serveStatic(urlstr, env) {
   const r = await env.ASSETS.fetch(urlstr);
   const h = new Headers(r.headers);
   h.set('Cache-Control', 'no-store');
+  const path = new URL(urlstr).pathname;
+  if (r.ok && path === '/assets/admin.js') {
+    const script = (await r.text()).replace('口令即新身份', '用户名保持不变');
+    h.delete('Content-Length');
+    h.delete('ETag');
+    return new Response(script, {status:r.status, headers:h});
+  }
+  if (r.ok && (path === '/login.html' || path === '/admin.html')) {
+    let html = await r.text();
+    if (path === '/login.html') {
+      html = html.replace(/<script>[\s\S]*?<\/script>/g, '').replace(/<main[\s\S]*?<\/main>/, '<main class="login-card"><h1>📈 Stocks 研究站</h1>' + LOGIN_FORM + '</main>');
+    } else {
+      html = html.replace('游客只凭口令登录（口令即身份），把口令告诉对应的人即可。',
+        '创建时口令作为用户名和初始密码。建议告知游客首次登录后修改密码')
+        .replace('口令（身份）', '用户名');
+    }
+    h.delete('Content-Length');
+    h.delete('ETag');
+    return new Response(html, {status:r.status, headers:h});
+  }
   return new Response(r.body, { status: r.status, headers: h });
 }
 
 // ---------- API handlers ----------
 async function issueSession(user, env) {
+  await env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(nowIso()).run();
   const token = crypto.randomUUID();
   const exp = addDays(SESSION_DAYS);
   await env.DB.prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
@@ -113,25 +163,35 @@ async function issueSession(user, env) {
     }
   });
 }
+// 首次请求起的一小时窗口；只有原子 UPDATE 返回的请求才可验证密码。
+async function reserveLogin(env, ip) {
+  const now = Date.now();
+  await env.DB.prepare('INSERT OR IGNORE INTO login_rate_limits (ip, attempts, window_start) VALUES (?, 0, ?)').bind(ip, now).run();
+  const slot = await env.DB.prepare(`UPDATE login_rate_limits
+    SET attempts = CASE WHEN window_start <= ? THEN 1 ELSE attempts + 1 END,
+        window_start = CASE WHEN window_start <= ? THEN ? ELSE window_start END
+    WHERE ip = ? AND (window_start <= ? OR attempts < 8)
+    RETURNING attempts, window_start`).bind(now - 3600000, now - 3600000, now, ip, now - 3600000).first();
+  if (slot) return {...slot, allowed:true};
+  const locked = await env.DB.prepare('SELECT attempts, window_start FROM login_rate_limits WHERE ip = ?').bind(ip).first();
+  return {...locked, allowed:false};
+}
 async function apiLogin(request, env) {
-  let body = {};
-  try { body = await request.json(); } catch (e) {}
-  const username = (body.username || '').trim();
-  const passphrase = body.passphrase || '';
-  if (!passphrase) return json({ error: '请输入口令' }, 400);
-  if (!username) {
-    // 游客：只有口令（身份=口令），遍历启用的游客逐个比对
-    const guests = (await env.DB.prepare("SELECT * FROM users WHERE role = 'guest' AND active = 1").all()).results;
-    for (const g of guests) {
-      if (await verifyPass(passphrase, g.passphrase_hash)) return issueSession(g, env);
-    }
-    return json({ error: '口令错误' }, 401);
-  }
-  // 管理员/具名用户：用户名 + 口令
+  const body = await stringBody(request, ['username', 'password']);
+  const username = body.username;
+  const password = body.password;
+  if (!username || !password) return json({error:'请输入用户名和密码'}, 400);
+  // Cloudflare 提供的可信来源地址；不信任客户端 X-Forwarded-For。
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const slot = await reserveLogin(env, ip);
+  const unlock_at = new Date(slot.window_start + 3600000).toISOString();
+  if (!slot.allowed) return json({error:'登录次数已用完', remaining:0, unlock_at}, 429);
   const user = await env.DB.prepare('SELECT * FROM users WHERE username = ? AND active = 1').bind(username).first();
-  if (!user) return json({ error: '用户名或口令错误' }, 401);
-  const ok = await verifyPass(passphrase, user.passphrase_hash);
-  if (!ok) return json({ error: '用户名或口令错误' }, 401);
+  if (!user || !await verifyPass(password, user.password_hash)) {
+    const remaining = 8 - slot.attempts;
+    return json({error:'用户名或密码错误', remaining, ...(remaining === 0 ? {unlock_at} : {})}, remaining === 0 ? 429 : 401);
+  }
+  await env.DB.prepare('UPDATE login_rate_limits SET attempts = 0 WHERE ip = ? AND window_start = ?').bind(ip, slot.window_start).run();
   return issueSession(user, env);
 }
 async function apiLogout(request, env) {
@@ -190,6 +250,16 @@ async function apiIndustries(env) {
     'SELECT id, name, stage, summary, segments, tags, track_indicators FROM industries ORDER BY stage, name').all();
   return json({ ok: true, total: results.length, industries: results });
 }
+async function apiIndustriesOverview(env) {
+  const industries = (await env.DB.prepare('SELECT * FROM industries ORDER BY stage, name').all()).results;
+  const members = (await env.DB.prepare('SELECT DISTINCT il.line_id, s.code, s.name FROM industry_lines il JOIN stocks s ON s.code = il.stock_code ORDER BY s.name, s.code').all()).results;
+  const grouped = new Map();
+  for (const {line_id, code, name} of members) {
+    if (!grouped.has(line_id)) grouped.set(line_id, []);
+    grouped.get(line_id).push({code, name});
+  }
+  return json({ok:true, total:industries.length, industries:industries.map(i => ({...i, members:grouped.get(i.id) || []}))});
+}
 async function apiIndustry(env, id) {
   const ind = await env.DB.prepare(
     'SELECT id, name, stage, summary, segments, tags, track_indicators FROM industries WHERE id = ?').bind(id).first();
@@ -224,7 +294,14 @@ const MACRO_CORE = [
 ];
 const MACRO_SURPRISE_KW = ['中国社会融资规模', '中国新增人民币贷款'];
 
+let macroCache = {payload:null, fetched_at:0};
+function macroResponse(payload, cache) {
+  const response = json(payload);
+  response.headers.set('cache', cache);
+  return response;
+}
 async function apiMacro(env) {
+  if (macroCache.payload && Date.now() - macroCache.fetched_at < 3600000) return macroResponse(macroCache.payload, 'hit');
   const today = fmtLocal(new Date()).slice(0, 10).replace(/-/g, '');
   const yearAgo = String(Number(today.slice(0, 4)) - 2) + today.slice(4);
 
@@ -317,8 +394,9 @@ async function apiMacro(env) {
     '(SELECT MAX(month) FROM macro_series) ser, (SELECT MAX(trade_date) FROM macro_daily) dly'
   ).first()) || {};
 
-  return json({ ok: true, today, as_of: asOf, latest, surprises, series, daily, upcoming, conditions,
-    notes, regime, industries });
+  const payload = { ok: true, today, as_of: asOf, latest, surprises, series, daily, upcoming, conditions, notes, regime, industries };
+  macroCache = {payload, fetched_at:Date.now()};
+  return macroResponse(payload, 'miss');
 }
 
 // ---------- admin: 仅 admin，仅游客维护 ----------
@@ -334,9 +412,8 @@ async function adminListUsers(request, env) {
   return json({ ok: true, users: results });
 }
 async function adminCreateUser(request, env) {
-  let body = {};
-  try { body = await request.json(); } catch (e) {}
-  const passphrase = (body.passphrase || '').trim();   // 游客身份 = 口令本身
+  const body = await stringBody(request, ['passphrase']);
+  const passphrase = body.passphrase.trim();   // 用户名与初始密码取同一口令
   if (!passphrase) return json({ error: '登录口令必填' }, 400);
   if (passphrase.length < 3) return json({ error: '口令至少 3 位' }, 400);
   const exists = await env.DB.prepare('SELECT id FROM users WHERE username = ?').bind(passphrase).first();
@@ -344,40 +421,32 @@ async function adminCreateUser(request, env) {
   const hash = await hashPass(passphrase);
   const ts = nowIso();
   const res = await env.DB.prepare(
-    'INSERT INTO users (username, passphrase_hash, role, active, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)')
+    'INSERT INTO users (username, password_hash, role, active, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)')
     .bind(passphrase, hash, 'guest', ts, ts).run();
   return json({ ok: true, id: res.meta.last_row_id, username: passphrase });
 }
 async function adminResetPass(request, env, id) {
-  let body = {};
-  try { body = await request.json(); } catch (e) {}
-  const passphrase = (body.passphrase || '').trim();
+  const body = await stringBody(request, ['passphrase']);
+  const passphrase = body.passphrase.trim();
   if (!passphrase || passphrase.length < 3) return json({ error: '口令至少 3 位' }, 400);
-  const exists = await env.DB.prepare('SELECT id FROM users WHERE username = ? AND id != ?').bind(passphrase, id).first();
-  if (exists) return json({ error: '该口令已被其他用户使用' }, 409);
   const hash = await hashPass(passphrase);
-  await env.DB.prepare('UPDATE users SET username = ?, passphrase_hash = ?, updated_at = ? WHERE id = ?')
-    .bind(passphrase, hash, nowIso(), id).run();
+  await env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+    .bind(hash, nowIso(), id).run();
   await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id).run();
   return json({ ok: true });
 }
 async function changeMyPassword(request, env, u) {
-  let body = {};
-  try { body = await request.json(); } catch (e) {}
-  const current = body.current || '';
-  const next = (body.next || '').trim();
+  const body = await stringBody(request, ['current', 'next']);
+  const current = body.current;
+  const next = body.next;
   if (!next || next.length < 3) return json({ error: '新口令至少 3 位' }, 400);
   const user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(u.userId).first();
   if (!user) return json({ error: '用户不存在' }, 404);
-  const ok = await verifyPass(current, user.passphrase_hash);
+  const ok = await verifyPass(current, user.password_hash);
   if (!ok) return json({ error: '当前口令错误' }, 400);
   const hash = await hashPass(next);
-  await env.DB.prepare('UPDATE users SET passphrase_hash = ?, updated_at = ? WHERE id = ?')
+  await env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
     .bind(hash, nowIso(), u.userId).run();
-  // 游客身份=口令，改名同步（admin 不动）
-  if (user.role === 'guest') {
-    await env.DB.prepare('UPDATE users SET username = ? WHERE id = ?').bind(next, u.userId).run();
-  }
   // 强制所有会话失效（含当前），前端提示重新登录
   await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(u.userId).run();
   return json({ ok: true });
@@ -386,7 +455,10 @@ async function adminToggleUser(request, env, id) {
   const u = await env.DB.prepare('SELECT id, role FROM users WHERE id = ?').bind(id).first();
   if (!u) return json({ error: '用户不存在' }, 404);
   if (u.role === 'admin') return json({ error: '不能停用 admin' }, 400);
-  await env.DB.prepare('UPDATE users SET active = 1 - active, updated_at = ? WHERE id = ?').bind(nowIso(), id).run();
+  await env.DB.batch([
+    env.DB.prepare('UPDATE users SET active = 1 - active, updated_at = ? WHERE id = ?').bind(nowIso(), id),
+    env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id)
+  ]);
   return json({ ok: true });
 }
 async function adminDeleteUser(request, env, id) {
@@ -401,6 +473,7 @@ async function adminDeleteUser(request, env, id) {
 // ---------- main fetch ----------
 export default {
   async fetch(request, env) {
+    try {
     const url = new URL(request.url);
     const p = url.pathname;
     const method = request.method;
@@ -409,7 +482,7 @@ export default {
     if (p === '/api/health') return json({ ok: true, t: nowIso() });
 
     // 登录（唯一无需会话的 API）
-    if (p === '/api/login' && method === 'POST') return apiLogin(request, env);
+    if (p === '/api/login' && method === 'POST') return await apiLogin(request, env);
 
     // /api/* 一律需要会话
     if (p.startsWith('/api/')) {
@@ -417,7 +490,7 @@ export default {
       if (!u) return json({ error: '未登录' }, 401);
       if (p === '/api/logout' && method === 'POST') return apiLogout(request, env);
       if (p === '/api/me') return apiMe(request, env);
-      if (p === '/api/me/password' && method === 'POST') return changeMyPassword(request, env, u);
+      if (p === '/api/me/password' && method === 'POST') return await changeMyPassword(request, env, u);
       if (p === '/api/stocks' && method === 'GET') return apiStocks(request, env);
       if (p === '/api/macro' && method === 'GET') return apiMacro(env);
       if (p === '/api/stocks-detail') {
@@ -434,14 +507,22 @@ export default {
         const modules = (await env.DB.prepare(
           'SELECT m.id, m.module_key, m.title, m.template_key, m.sort_order FROM stock_modules m WHERE m.stock_code = ? AND m.visible = 1 ORDER BY m.sort_order, m.id').bind(code).all()).results;
         const moduleIds = modules.map(m => m.id);
-        const blocks = moduleIds.length ? (await env.DB.prepare(
-          `SELECT module_id, block_type, data_json, sort_order FROM module_blocks WHERE module_id IN (${moduleIds.map(() => '?').join(',')}) ORDER BY module_id, sort_order, id`
-        ).bind(...moduleIds).all()).results : [];
+        const blocks = [];
+        for (let i = 0; i < moduleIds.length; i += 100) {
+          const ids = moduleIds.slice(i, i + 100);
+          blocks.push(...(await env.DB.prepare(
+            `SELECT id, module_id, block_type, data_json, sort_order FROM module_blocks WHERE module_id IN (${ids.map(() => '?').join(',')}) ORDER BY module_id, sort_order, id`
+          ).bind(...ids).all()).results);
+        }
+        const warnings = [];
         const blocksByModule = {};
         for (const b of blocks) {
-          (blocksByModule[b.module_id] = blocksByModule[b.module_id] || []).push({
-            type: b.block_type, data: JSON.parse(b.data_json || '{}'), sort_order: b.sort_order
-          });
+          try {
+            const data = JSON.parse(b.data_json);
+            (blocksByModule[b.module_id] = blocksByModule[b.module_id] || []).push({type:b.block_type, data, sort_order:b.sort_order});
+          } catch {
+            warnings.push(`模块 ${b.module_id} 的内容块 ${b.id} data_json 无效，已跳过`);
+          }
         }
         const rules = (await env.DB.prepare(
           'SELECT dimension, indicator, red, yellow, green, current_light, current_note FROM tracking_rules WHERE stock_code = ? ORDER BY sort_order, id').bind(code).all()).results;
@@ -458,8 +539,9 @@ export default {
             'SELECT rating, rating_zone, r0, r0_detail, r1, r1_detail, r2, r2_detail, r3, r3_detail, r4, r4_detail, ' +
             'deep_json, reasons, as_of, checked_at FROM risk_checks WHERE stock_code = ?').bind(code).first();
         } catch (e) { risk = null; }
-        return json({ ok: true, stock, lines, modules: modules.map(m => ({ ...m, blocks: blocksByModule[m.id] || [] })), rules, data, catalysts, pe, risk: risk || null });
+        return json({ ok: true, warnings, stock, lines, modules: modules.map(m => ({ ...m, blocks: blocksByModule[m.id] || [] })), rules, data, catalysts, pe, risk: risk || null });
       }
+      if (p === '/api/industries/overview' && method === 'GET') return apiIndustriesOverview(env);
       if (p === '/api/industries' && method === 'GET') return apiIndustries(env);
       const am_ind = p.match(/^\/api\/industry\/([^\/]+)$/);
       if (am_ind && method === 'GET') return apiIndustry(env, decodeURIComponent(am_ind[1]));
@@ -479,8 +561,8 @@ export default {
         const id = am[1] ? parseInt(am[1], 10) : null;
         const action = am[2] || '';
         if (method === 'GET' && !id) return adminListUsers(request, env);
-        if (method === 'POST' && !id) return adminCreateUser(request, env);
-        if (method === 'POST' && id && action === 'reset') return adminResetPass(request, env, id);
+        if (method === 'POST' && !id) return await adminCreateUser(request, env);
+        if (method === 'POST' && id && action === 'reset') return await adminResetPass(request, env, id);
         if (method === 'POST' && id && action === 'toggle') return adminToggleUser(request, env, id);
         if (method === 'DELETE' && id) return adminDeleteUser(request, env, id);
         return json({ error: '不支持的操作' }, 400);
@@ -532,6 +614,10 @@ export default {
     const target = p === '/'
       ? '/index.html'
       : (p === '/admin' ? '/admin.html' : (pageMap[p] || p));
-    return serveStatic(url.origin + target, env);
+    return await serveStatic(url.origin + target, env);
+    } catch (error) {
+      if (error instanceof InputError) return json({error:error.message}, 400);
+      throw error;
+    }
   }
 };

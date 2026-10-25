@@ -28,6 +28,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -87,16 +88,23 @@ def split_items(items, n, what):
     return out
 
 
+def validate_code(code):
+    # 站点主键一直是 ts_code（例如 600519.SH），不能改为纯六位导致查不到旧记录。
+    if not isinstance(code, str) or not re.fullmatch(r'[0-9]{6}\.(SH|SZ|BJ)', code):
+        raise SystemExit('股票代码格式必须为六位数字加 .SH/.SZ/.BJ: ' + str(code))
+    return code
+
+
 def check_codes(codes):
-    db = cf_d1.find_db()
-    if not db:
-        raise SystemExit('D1 不存在，先跑 create-bound')
     codes = [c.strip() for c in codes.split(',') if c.strip()]
     if not codes:
         raise SystemExit('--check 需要逗号分隔的 ts_code')
-    # D1 HTTP API 不支持 ? 占位符，ts_code 为受控格式（数字+.SH/.SZ）直接内插
-    in_list = ', '.join(f"'{c}'" for c in codes)
-    ok, rows, _m, err = cf_d1.execute_sql(db, f"SELECT code, name, category, subtype FROM stocks WHERE code IN ({in_list})")
+    codes = [validate_code(c) for c in codes]
+    db = cf_d1.find_db()
+    if not db:
+        raise SystemExit('D1 不存在，先跑 create-bound')
+    placeholders = ", ".join("?" for _ in codes)
+    ok, rows, _m, err = cf_d1.execute_sql(db, f"SELECT code, name, category, subtype FROM stocks WHERE code IN ({placeholders})", codes)
     if not ok:
         raise SystemExit('查询失败: ' + json.dumps(err, ensure_ascii=False))
     have = {r['code']: r for r in rows}
@@ -109,64 +117,47 @@ def check_codes(codes):
     return missing
 
 
-def build_sql(a):
-    lines_sql = None
+def build_statements(a):
+    """返回 SQL 和独立参数；留档 SQL 与线上执行共用同一份数据。"""
+    validate_code(a.code)
     line_parts = split_items(a.line, 5, 'line')
-    line_cats = list(getattr(a, 'line_cat', None) or [])
-    if line_cats and len(line_cats) != len(line_parts or []):
-        raise SystemExit(
-            f'--line-cat 数量({len(line_cats)}) 与 --line 数量({len(line_parts or [])}) 不一致，'
-            '请按 --line 顺序一一对应')
-    if line_parts:
-        if line_cats:
-            vals = ', '.join(
-                f"('{a.code}', '{q(p[0])}', '{q(p[1])}', '{q(p[2])}', '{q(line_cats[i])}', '{q(p[3])}', '{q(p[4])}', {i})"
-                for i, p in enumerate(line_parts)
-            )
-            lines_sql = (
-                "INSERT INTO industry_lines (stock_code, line_id, position, weight, lineCat, segment, note, sort_order) VALUES "
-                + vals
-            )
-        else:
-            vals = ', '.join(
-                f"('{a.code}', '{q(p[0])}', '{q(p[1])}', '{q(p[2])}', '{q(p[3])}', '{q(p[4])}', {i})"
-                for i, p in enumerate(line_parts)
-            )
-            lines_sql = (
-                "INSERT INTO industry_lines (stock_code, line_id, position, weight, segment, note, sort_order) VALUES "
-                + vals
-            )
-
-    rules_sql = None
     rule_parts = split_items(a.rule, 5, 'rule')
-    if rule_parts:
-        vals = ', '.join(
-            f"('{a.code}', '{q(p[0])}', '{q(p[1])}', '{q(p[2])}', '{q(p[3])}', '{q(p[4])}', {i})"
-            for i, p in enumerate(rule_parts)
-        )
-        rules_sql = (
-            "INSERT INTO tracking_rules (stock_code, dimension, indicator, red, yellow, green, sort_order) VALUES "
-            + vals
-        )
+    line_cats = list(getattr(a, 'line_cat', None) or [])
+    if line_cats and len(line_cats) != len(line_parts):
+        raise SystemExit('--line-cat 数量必须与 --line 一致')
+    buy_range = '[]' if a.category == 'swing' else parse_buy_range(a.buy_range)
+    statements = []
 
-    # swing 类不做估值（只短线操作、不判断便宜）→ 合理估值带一律留空，与站点既有 swing 约定一致
-    buy_range_sql = '[]' if a.category == 'swing' else parse_buy_range(a.buy_range)
-    if a.category == 'swing' and a.buy_range.strip() not in ('', '[]'):
-        print(f'  ℹ️  swing 类不做估值：忽略 --buy-range {a.buy_range}，按 [] 写入')
-    stocks_sql = (
-        "INSERT INTO stocks (code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type, tracked, added_at) VALUES "
-        f"('{a.code}', '{q(a.name)}', '{q(a.sector)}', '{a.category}', '{q(a.subtype or '')}', "
-        f"'{q(parse_tags(a.tags))}', '{q(a.desc or '')}', "
-        f"{a.pe if a.pe is not None else 'NULL'}, '{a.pe_date or ''}', "
-        f"'{buy_range_sql}', '{a.buy_range_type}', {1 if a.tracked else 0}, "
-        f"'{a.added_at or ''}')"
-    )
-    parts = [stocks_sql]
-    if lines_sql:
-        parts.append(lines_sql)
-    if rules_sql:
-        parts.append(rules_sql)
-    return parts, line_parts, rule_parts
+    def insert(table, columns, rows):
+        if not rows:
+            return
+        placeholders = ', '.join('(' + ', '.join('?' for _ in row) + ')' for row in rows)
+        statements.append((f"INSERT INTO {table} ({columns}) VALUES {placeholders}",
+                           [value for row in rows for value in row]))
+
+    insert('stocks', 'code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type, tracked, added_at', [[
+        a.code, a.name, a.sector, a.category, a.subtype or '', parse_tags(a.tags),
+        a.desc or '', a.pe, a.pe_date or '', buy_range, a.buy_range_type,
+        1 if a.tracked else 0, a.added_at or '']])
+    insert('industry_lines', 'stock_code, line_id, position, weight, lineCat, segment, note, sort_order', [
+        [a.code, *parts[:3], line_cats[i] if line_cats else '', *parts[3:], i]
+        for i, parts in enumerate(line_parts)])
+    insert('tracking_rules', 'stock_code, dimension, indicator, red, yellow, green, sort_order', [
+        [a.code, *parts, i] for i, parts in enumerate(rule_parts)])
+    return statements, line_parts, rule_parts
+
+
+def build_sql(a):
+    # 仅用于离线留档；实际 D1 请求使用 build_statements 的参数绑定。
+    statements, lines, rules = build_statements(a)
+    def literal(value):
+        if value is None:
+            return 'NULL'
+        if isinstance(value, (int, float)):
+            return str(value)
+        return "'" + q(value) + "'"
+    return [sql.replace('?', '{}').format(*(literal(v) for v in params))
+            for sql, params in statements], lines, rules
 
 
 def main():
@@ -206,22 +197,11 @@ def main():
     if a.category is None:
         raise SystemExit('--category 必填，可选: ' + ', '.join(CATEGORIES))
 
+    validate_code(a.code)
+
     # added_at 默认当前本地时间戳（'YYYY-MM-DD HH:MM:SS'），支持 --added-at 覆盖
     if not a.added_at:
         a.added_at = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-    db = cf_d1.find_db()
-    if not db:
-        raise SystemExit('D1 不存在，先跑 create-bound')
-
-    # 已存在检查
-    ok, existing, _m, err = cf_d1.execute_sql(
-        db, f"SELECT code, name FROM stocks WHERE code = '{a.code}'")
-    if not ok:
-        raise SystemExit('查询失败: ' + json.dumps(err, ensure_ascii=False))
-    if existing and not a.replace:
-        print(f'⚠️  {a.code} 已在站内（{existing[0]["name"]}）。已存在时用 --replace 重收（会先删旧 stocks/lines/rules）。')
-        return
 
     parts, line_parts, rule_parts = build_sql(a)
     sql_text = ';\n'.join(parts) + ';\n'
@@ -235,19 +215,33 @@ def main():
         print(sql_text[:1000])
         return
 
+    db = cf_d1.find_db()
+    if not db:
+        raise SystemExit('D1 不存在，先跑 create-bound')
+
+    # 已存在检查
+    ok, existing, _m, err = cf_d1.execute_sql(
+        db, "SELECT code, name FROM stocks WHERE code = ?", [a.code])
+    if not ok:
+        raise SystemExit('查询失败: ' + json.dumps(err, ensure_ascii=False))
+    if existing and not a.replace:
+        print(f'⚠️  {a.code} 已在站内（{existing[0]["name"]}）。已存在时用 --replace 重收（会先删旧 stocks/lines/rules）。')
+        return
+
     if a.replace:
         for stmt in [
-            f"DELETE FROM industry_lines WHERE stock_code = '{a.code}'",
-            f"DELETE FROM tracking_rules WHERE stock_code = '{a.code}'",
-            f"DELETE FROM stocks WHERE code = '{a.code}'",
+            "DELETE FROM industry_lines WHERE stock_code = ?",
+            "DELETE FROM tracking_rules WHERE stock_code = ?",
+            "DELETE FROM stocks WHERE code = ?",
         ]:
-            ok, _r, _m, err = cf_d1.execute_sql(db, stmt)
+            ok, _r, _m, err = cf_d1.execute_sql(db, stmt, [a.code])
             if not ok:
                 raise SystemExit('清理旧记录失败: ' + json.dumps(err, ensure_ascii=False))
         print(f'[replace] 已删除 {a.code} 旧 stocks/lines/rules')
 
-    for i, stmt in enumerate(parts, 1):
-        ok, rows, meta, err = cf_d1.execute_sql(db, stmt)
+    statements, _, _ = build_statements(a)
+    for i, (stmt, params) in enumerate(statements, 1):
+        ok, rows, meta, err = cf_d1.execute_sql(db, stmt, params)
         if not ok:
             print(f'[FAIL] 语句 {i}: {stmt[:120]}...')
             print('  errors:', json.dumps(err, ensure_ascii=False)[:500])
@@ -256,7 +250,7 @@ def main():
 
     # 验证
     ok, rows, _m, err = cf_d1.execute_sql(
-        db, f"SELECT code, name, category, pe_current, pe_date, ttm_buy_range, buy_range_type FROM stocks WHERE code = '{a.code}'")
+        db, "SELECT code, name, category, pe_current, pe_date, ttm_buy_range, buy_range_type FROM stocks WHERE code = ?", [a.code])
     print('== 验证 ==')
     if ok and rows:
         r = rows[0]
@@ -264,14 +258,14 @@ def main():
               f'买点={r["ttm_buy_range"]}@{r["buy_range_type"]}')
     if line_parts:
         ok, rows, _m, err = cf_d1.execute_sql(
-            db, f"SELECT line_id, position, weight, lineCat FROM industry_lines WHERE stock_code = '{a.code}' ORDER BY sort_order")
+            db, "SELECT line_id, position, weight, lineCat FROM industry_lines WHERE stock_code = ? ORDER BY sort_order", [a.code])
         if ok:
             print('  lines:', ', '.join(
                 f'{r["line_id"]}({r["position"]}/{r["weight"]}'
                 f'{"/" + r["lineCat"] if r["lineCat"] else ""})' for r in rows))
     if rule_parts:
         ok, rows, _m, err = cf_d1.execute_sql(
-            db, f"SELECT dimension FROM tracking_rules WHERE stock_code = '{a.code}' ORDER BY sort_order")
+            db, "SELECT dimension FROM tracking_rules WHERE stock_code = ? ORDER BY sort_order", [a.code])
         if ok:
             print('  rules:', ', '.join(r['dimension'] for r in rows))
     print(f'SQL 留档: {out}')
@@ -279,34 +273,34 @@ def main():
     # 完整性检查：提示收录后还需补齐的数据（防"模板一样"问题再犯）
     print('== 完整性检查 ==')
     ok, rows, _m, _e = cf_d1.execute_sql(
-        db, f"SELECT COUNT(*) AS n FROM pe_history WHERE stock_code = '{a.code}'")
+        db, "SELECT COUNT(*) AS n FROM pe_history WHERE stock_code = ?", [a.code])
     if ok and rows and rows[0]['n'] == 0:
         print(f'  ⚠️  pe_history 为空 → 运行: python3 scripts/backfill_pe.py --code {a.code}')
     else:
         print(f'  ✅ pe_history 已就绪')
     ok, rows, _m, _e = cf_d1.execute_sql(
-        db, f"SELECT COUNT(*) AS n FROM tracking_data WHERE stock_code = '{a.code}'")
+        db, "SELECT COUNT(*) AS n FROM tracking_data WHERE stock_code = ?", [a.code])
     if ok and rows and rows[0]['n'] == 0:
         print(f'  ⚠️  tracking_data（9维行情）为空 → 运行: python3 scripts/backfill_tracking.py --code {a.code}')
     else:
         print(f'  ✅ tracking_data 已就绪')
     if a.category in ('core', 'frontier'):
         ok, rows, _m, _e = cf_d1.execute_sql(
-            db, f"SELECT COUNT(*) AS n FROM stock_modules WHERE stock_code = '{a.code}'")
+            db, "SELECT COUNT(*) AS n FROM stock_modules WHERE stock_code = ?", [a.code])
         if ok and rows and rows[0]['n'] == 0:
             print(f'  ⚠️  {a.category} 类未写重点内容模块（stock_modules）→ 参照 data/seed_301165_modules.sql 补 position_check/zhongye_summary/fulfillment_track')
         else:
             print(f'  ✅ 重点内容模块已就绪')
     if a.category == 'swing':
         ok, rows, _m, _e = cf_d1.execute_sql(
-            db, f"SELECT COUNT(*) AS n FROM stock_modules WHERE stock_code = '{a.code}' AND module_key = 'swing_discipline'")
+            db, "SELECT COUNT(*) AS n FROM stock_modules WHERE stock_code = ? AND module_key = 'swing_discipline'", [a.code])
         if ok and rows and rows[0]['n'] == 0:
             print(f'  ⚠️  swing 类未写波段纪律模块（swing_discipline）→ 参照 data/seed_swing_discipline.sql 补')
         else:
             print(f'  ✅ 波段纪律模块已就绪')
     if a.subtype == '爆发':
         ok, rows, _m, _e = cf_d1.execute_sql(
-            db, f"SELECT COUNT(*) AS n FROM industry_lines WHERE stock_code = '{a.code}' AND lineCat = 'explosion'")
+            db, "SELECT COUNT(*) AS n FROM industry_lines WHERE stock_code = ? AND lineCat = 'explosion'", [a.code])
         if ok and rows and rows[0]['n'] == 0:
             print(f'  ⚠️  爆发型标的产线未标 lineCat=explosion → 重收时加 --line-cat explosion'
                   f'（或 UPDATE industry_lines SET lineCat=\'explosion\' WHERE stock_code=\'{a.code}\'）')
@@ -314,7 +308,7 @@ def main():
             print(f'  ✅ 爆发线已标 lineCat=explosion')
     if line_parts and not a.line_cat:
         ok, rows, _m, _e = cf_d1.execute_sql(
-            db, f"SELECT COUNT(*) AS n FROM industry_lines WHERE stock_code = '{a.code}' AND lineCat != ''")
+            db, "SELECT COUNT(*) AS n FROM industry_lines WHERE stock_code = ? AND lineCat != ''", [a.code])
         if ok and rows and rows[0]['n'] == 0:
             print(f'  ⚠️  产线未标 lineCat → 重收时加 --line-cat（core 主脉常标 mainline，前瞻卡位标 frontier）')
         else:
