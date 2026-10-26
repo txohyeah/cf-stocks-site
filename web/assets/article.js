@@ -136,10 +136,41 @@ async function load() {
   document.title = a.title + ' · Stocks 研究站';
   const el = document.getElementById('article');
   const { html, toc } = md(a.content_md || '');
-  el.innerHTML = '<h1>' + esc(a.title) + '</h1>' +
+  const main = '<h1>' + esc(a.title) + '</h1>' +
     (a.summary ? '<p class="ar-summary">' + esc(a.summary) + '</p>' : '') +
     '<div class="ar-meta">' + esc((a.updated_at || '').slice(0, 10)) + '</div>' +
-    tocHtml(toc) + '<div class="ar-body">' + html + '</div>';
+    '<div class="ar-body">' + html + '</div>';
+  const tocNav = tocHtml(toc);
+  // 目录≥3条时移出正文流：宽屏粘性右栏，窄屏回落正文上方（2026-10-26 用户指定）
+  el.innerHTML = tocNav
+    ? '<div class="ar-layout"><article class="markdown ar-main">' + main + '</article>' + tocNav + '</div>'
+    : '<article class="markdown">' + main + '</article>';
+  if (tocNav) spyToc();
+}
+
+/* 目录滚动高亮：当前章节的左轨点亮 */
+function spyToc() {
+  const links = Array.from(document.querySelectorAll('.ar-toc a[href^="#"]'));
+  if (!links.length) return;
+  const entries = links
+    .map(a => ({ a, el: document.getElementById(a.getAttribute('href').slice(1)) }))
+    .filter(x => x.el);
+  if (!entries.length) return;
+  let current = null;
+  function onScroll() {
+    let active = entries[0];
+    for (const e of entries) {
+      if (e.el.getBoundingClientRect().top <= 96) active = e;
+    }
+    if (active && active.a !== current) {
+      links.forEach(l => l.classList.remove('active'));
+      active.a.classList.add('active');
+      current = active.a;
+    }
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll);
+  onScroll();
 }
 
 document.getElementById('logout-btn').addEventListener('click', async () => {
