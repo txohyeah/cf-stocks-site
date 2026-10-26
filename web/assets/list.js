@@ -203,8 +203,8 @@ async function renderCards() {
       ${lineStr ? `<div class="card-lines">${esc(lineStr)}</div>` : ''}
       <div class="card-desc">${esc(s.desc || '')}</div>
       <div class="card-meta">
-        <span>PE(TTM) <b>${s.pe_current != null ? Number(s.pe_current).toFixed(2) : '—'}</b></span>
-        <span title="${esc(buyRange.tip)}">合理区间 <b>${buyRange.text}</b></span>
+        <span class="quote-cell">PE(TTM) <b>${s.pe_current != null ? Number(s.pe_current).toFixed(2) : '—'}</b></span>
+        <span class="quote-cell" title="${esc(buyRange.tip)}">合理区间 <b>${buyRange.text}</b></span>
       </div>
       <div class="card-badges">${fmtTags(s.tags).slice(0, 5).map(t => '<span class="badge">' + esc(t) + '</span>').join('')}</div>`;
     card.onclick = () => { location.href = '/stocks/' + s.code; };

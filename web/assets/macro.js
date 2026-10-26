@@ -48,15 +48,15 @@ function gridLines(y, y0, y1, W, PAD, fmt) {
   let g = '';
   for (let i = 0; i <= 4; i++) {
     const v = y0 + (y1 - y0) * i / 4, yy = y(v);
-    g += `<line x1="${PAD}" y1="${yy.toFixed(1)}" x2="${W - 12}" y2="${yy.toFixed(1)}" stroke="${C_GRID}" stroke-width="1"/>` +
-      `<text x="${PAD - 6}" y="${(yy + 4).toFixed(1)}" fill="${C_MUTED}" font-size="11" text-anchor="end">${fmt(v)}</text>`;
+    g += `<line x1="${PAD}" y1="${yy.toFixed(1)}" x2="${W - 12}" y2="${yy.toFixed(1)}" stroke="var(--border)" stroke-width="1"/>` +
+      `<text x="${PAD - 6}" y="${(yy + 4).toFixed(1)}" fill="var(--muted)" font-size="11" text-anchor="end">${fmt(v)}</text>`;
   }
   return g;
 }
 function xLabels(pts, x, W, PAD, H, fmt) {
   const idxs = [0, Math.floor((pts.length - 1) / 2), pts.length - 1];
   return idxs.filter((v, i) => idxs.indexOf(v) === i).map(i =>
-    `<text x="${x(i).toFixed(1)}" y="${H - 6}" fill="${C_MUTED}" font-size="11" text-anchor="${i === 0 ? 'start' : (i === pts.length - 1 ? 'end' : 'middle')}">${fmt(pts[i].x)}</text>`
+    `<text x="${x(i).toFixed(1)}" y="${H - 6}" fill="var(--muted)" font-size="11" text-anchor="${i === 0 ? 'start' : (i === pts.length - 1 ? 'end' : 'middle')}">${fmt(pts[i].x)}</text>`
   ).join('');
 }
 /* 折线图：pts = [{x:'2026-08', y:12.3}] */
@@ -75,7 +75,7 @@ function lineSVG(pts, o) {
   const last = pts[pts.length - 1];
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
     ${gridLines(y, y0, y1, W, PAD, o.yfmt || (v => num(v, 1)))}
-    ${o.zero ? `<line x1="${PAD}" y1="${y(0).toFixed(1)}" x2="${W - 12}" y2="${y(0).toFixed(1)}" stroke="${C_MUTED}" stroke-width="1" stroke-dasharray="4 3"/>` : ''}
+    ${o.zero ? `<line x1="${PAD}" y1="${y(0).toFixed(1)}" x2="${W - 12}" y2="${y(0).toFixed(1)}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="4 3"/>` : ''}
     <path d="${d}" fill="none" stroke="${o.color || C_MAIN}" stroke-width="2.2" stroke-linejoin="round"/>
     <circle cx="${x(pts.length - 1).toFixed(1)}" cy="${y(last.y).toFixed(1)}" r="3.6" fill="${o.dot || '#79b8ff'}"/>
     ${xLabels(pts, x, W, PAD, H, o.xfmt || (v => v))}
@@ -105,7 +105,7 @@ function multiLineSVG(pts, series, o) {
   }
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
     ${gridLines(y, y0, y1, W, PAD, o.yfmt || (v => num(v, 1)))}
-    ${o.zero ? `<line x1="${PAD}" y1="${y(0).toFixed(1)}" x2="${W - 12}" y2="${y(0).toFixed(1)}" stroke="${C_MUTED}" stroke-width="1" stroke-dasharray="4 3"/>` : ''}
+    ${o.zero ? `<line x1="${PAD}" y1="${y(0).toFixed(1)}" x2="${W - 12}" y2="${y(0).toFixed(1)}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="4 3"/>` : ''}
     ${paths}${xLabels(pts, x, W, PAD, H, o.xfmt || (v => v))}</svg>`;
 }
 /* 柱状图（可正负） */
@@ -126,7 +126,7 @@ function barSVG(pts, o) {
     if (p.y == null) return;
     const yv = y(p.y), yz = y(0);
     const top = Math.min(yv, yz), h = Math.max(1.5, Math.abs(yv - yz));
-    bars += `<rect x="${(x(i) + bw * 0.18).toFixed(1)}" y="${top.toFixed(1)}" width="${(bw * 0.64).toFixed(1)}" height="${h.toFixed(1)}" fill="${p.y >= 0 ? (o.color || C_MAIN) : (o.negColor || C_DOWN)}" rx="1.5"/>`;
+    bars += `<rect x="${(x(i) + bw * 0.18).toFixed(1)}" y="${top.toFixed(1)}" width="${(bw * 0.64).toFixed(1)}" height="${h.toFixed(1)}" fill="${p.y >= 0 ? 'var(--red)' : 'var(--green)'}" rx="1.5"/>`;
   });
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
     ${gridLines(y, y0, y1, W, PAD, o.yfmt || (v => num(v, 1)))}
@@ -393,8 +393,8 @@ function renderSurprise(d) {
     return `<div class="sr-row">
       <span class="sr-label">${dateCn(r.date).slice(5)} ${tag}${tagMonth ? '·' + tagMonth + '月' : ''}</span>
       <span class="sr-bar"><svg viewBox="0 0 100 16" preserveAspectRatio="none">
-        <rect x="49.7" y="0" width="0.6" height="16" fill="${C_MUTED}"/>
-        <rect x="${left.toFixed(1)}" y="3" width="${Math.max(0.8, w).toFixed(1)}" height="10" fill="${dv >= 0 ? C_UP : C_DOWN}" rx="1"/>
+        <rect x="49.7" y="0" width="0.6" height="16" fill="var(--muted)"/>
+        <rect x="${left.toFixed(1)}" y="3" width="${Math.max(0.8, w).toFixed(1)}" height="10" fill="${dv >= 0 ? 'var(--red)' : 'var(--green)'}" rx="1"/>
       </svg></span>
       <span class="sr-val">实际 <b>${fmtYuan(yuan)}</b> ／ 预期 ${fore == null ? '—' : fmtYuan(fore)}
         <span class="${dv >= 0 ? 'mc-up' : 'mc-down'}">（${dv >= 0 ? '+' : ''}${fmtYuan(dv)}）</span>
@@ -402,7 +402,7 @@ function renderSurprise(d) {
     </div>`;
   }).join('');
   return `<div class="sr-list">${body}</div>
-    <p class="mc-note">柱子方向 = 实际减预期：<span class="mc-up">向右（绿）为超预期</span>、<span class="mc-down">向左（红）为不及预期</span>。
+    <p class="mc-note">柱子方向 = 实际减预期：<span class="mc-up">向右（红）为超预期</span>、<span class="mc-down">向左（绿）为不及预期</span>。
       社融/信贷是按月发布的<b>单月增量</b>（如 1,660.0B = 1.66 万亿），不是存量增速。
       每行小字是<b>绝对水平</b>的参照：近 12 期分位、去年同期、历年同期均值 ——
       预期差只说明"比机构猜的高还是低"，这两列才说明"这个数本身算不算弱"。</p>`;

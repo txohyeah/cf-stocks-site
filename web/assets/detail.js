@@ -142,24 +142,24 @@ function peChartSVG(pe, buyRange, stock) {
   for (let i = 0; i <= 4; i++) {
     const v = y0 + (y1 - y0) * i / 4;
     const yy = y(v);
-    grid += `<line x1="${PAD}" y1="${yy.toFixed(1)}" x2="${W - 16}" y2="${yy.toFixed(1)}" stroke="#2e3a49" stroke-width="1"/>
-      <text x="${PAD - 8}" y="${(yy + 4).toFixed(1)}" fill="#8b98a9" font-size="11" text-anchor="end">${num(v, 1)}</text>`;
+    grid += `<line x1="${PAD}" y1="${yy.toFixed(1)}" x2="${W - 16}" y2="${yy.toFixed(1)}" stroke="var(--border)" stroke-width="1"/>
+      <text x="${PAD - 8}" y="${(yy + 4).toFixed(1)}" fill="var(--muted)" font-size="11" text-anchor="end">${num(v, 1)}</text>`;
   }
   let xlabels = '';
   const idxs = [0, Math.floor((pe.length - 1) / 2), pe.length - 1];
   for (const i of idxs) {
-    xlabels += `<text x="${x(i).toFixed(1)}" y="${H - PAD + 18}" fill="#8b98a9" font-size="11" text-anchor="middle">${fmtDate(pe[i].trade_date)}</text>`;
+    xlabels += `<text x="${x(i).toFixed(1)}" y="${H - PAD + 18}" fill="var(--muted)" font-size="11" text-anchor="middle">${fmtDate(pe[i].trade_date)}</text>`;
   }
   let band = '';
   if (buyRange && buyRange.length === 2) {
     const yLo = y(buyRange[0]), yHi = y(buyRange[1]);
     band = `<rect x="${PAD}" y="${yHi.toFixed(1)}" width="${W - PAD - 16}" height="${Math.abs(yLo - yHi).toFixed(1)}" fill="rgba(63,185,80,.14)" stroke="rgba(63,185,80,.4)" stroke-dasharray="4 3"/>
-      <text x="${W - 18}" y="${((yHi + yLo) / 2 + 4).toFixed(1)}" fill="#57d368" font-size="11" text-anchor="end">合理区间 ${num(buyRange[0])}~${num(buyRange[1])}x</text>`;
+      <text x="${W - 18}" y="${((yHi + yLo) / 2 + 4).toFixed(1)}" fill="var(--accent)" font-size="11" text-anchor="end">合理区间 ${num(buyRange[0])}~${num(buyRange[1])}x</text>`;
   }
   const last = pe[pe.length - 1];
   const lastX = x(pe.length - 1), lastY = y(last.pe_ttm);
-  const dot = `<circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="4" fill="#4c9aff"/>
-    <text x="${(lastX - 8).toFixed(1)}" y="${(lastY - 10).toFixed(1)}" fill="#79b8ff" font-size="12" text-anchor="end" font-weight="700">${num(last.pe_ttm)}</text>`;
+  const dot = `<circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="4" fill="var(--accent)"/>
+    <text x="${(lastX - 8).toFixed(1)}" y="${(lastY - 10).toFixed(1)}" fill="var(--accent)" font-size="12" text-anchor="end" font-weight="700">${num(last.pe_ttm)}</text>`;
   const sorted = vals.slice().sort((a, b) => a - b);
   const med = pctRank(sorted, 0.5), p20 = pctRank(sorted, 0.2), p80 = pctRank(sorted, 0.8);
   // ⚠️ 亏损股没有当期 PE（tushare 对 TTM 亏损不给 pe_ttm），这条尾巴可能停在几年前。
@@ -174,7 +174,7 @@ function peChartSVG(pe, buyRange, stock) {
     : '';
   return `<div class="pe-chart"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
     ${grid}${xlabels}${band}
-    <path d="${path}" fill="none" stroke="#4c9aff" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
     ${dot}
   </svg><p class="chart-info">${info}</p>${warn}</div>`;
 }
@@ -400,7 +400,7 @@ function renderDividend(d) {
   const td = (d.data || []).find(x => x.dimension === 'dv_ratio');
   const pe = (d.data || []).find(x => x.dimension === 'pe_ttm');
   return `<div class="div-cards">
-    <div class="card-static"><div class="cs-label">近12月股息率</div><div class="cs-val green">${td ? num(td.value, 2) + '%' : '—'}</div><div class="cs-sub">${td ? fmtDate(td.as_of) : ''}</div></div>
+    <div class="card-static"><div class="cs-label">近12月股息率</div><div class="cs-val">${td ? num(td.value, 2) + '%' : '—'}</div><div class="cs-sub">${td ? fmtDate(td.as_of) : ''}</div></div>
     <div class="card-static"><div class="cs-label">PE(TTM)</div><div class="cs-val">${pe ? num(pe.value, 1) : '—'}</div></div>
   </div>`;
 }

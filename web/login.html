@@ -10,7 +10,8 @@
 </head>
 <body class="login-body">
 <main class="login-card">
-  <h1 id="logo">📈 Stocks 研究站</h1>
+  <div class="login-theme"><button type="button" id="theme-btn" class="btn-theme" aria-label="切换深浅主题"></button></div>
+  <h1 id="logo">Stocks 研究站</h1>
   <p class="login-sub" id="login-sub">输入口令登录</p>
 
   <!-- 游客登录：仅口令 -->
@@ -91,5 +92,6 @@ adminForm.addEventListener('submit', async (e) => {
   } catch (err) { msg.textContent = '网络错误，请重试'; }
 });
 </script>
+<script src="/assets/theme.js"></script>
 </body>
 </html>
