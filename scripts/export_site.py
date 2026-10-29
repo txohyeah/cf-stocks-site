@@ -39,6 +39,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 
 import paths
@@ -77,6 +78,13 @@ def load_industries():
     with open(os.path.join(ARCHIVE, 'api_industries.json')) as f:
         return json.load(f)
 
+
+# 本管线不导出 stocks 表；六个估值契约列由 D1/显式派生流程管理，明确排除，
+# 不可把它们塞入下方子表白名单或从历史归档恢复覆盖。
+EXCLUDED_STOCK_COLUMNS = (
+    'range_case_id', 'range_method', 'range_basis', 'range_source',
+    'range_verified_at', 'range_stale_after',
+)
 
 CONTENT_COLUMNS = {
     'industry_lines': ['line_id', 'position', 'weight', 'lineCat', 'segment', 'note', 'sort_order'],
@@ -387,7 +395,17 @@ def main():
     ap.add_argument('--full', action='store_true', help='全量导出（空库重建用），不做 D1 差异比对')
     ap.add_argument('--dry-run', action='store_true', help='只统计不写文件')
     ap.add_argument('--allow-bulk', action='store_true', help=f'允许预计吃掉超过 {MAX_WRITE_ROWS} 单位写额度的生成')
+    ap.add_argument('--force', action='store_true', help='显式跳过估值区间一致性严格门禁')
     args = ap.parse_args()
+
+    if args.force:
+        print('[FORCE] 已显式跳过区间一致性门禁', flush=True)
+    else:
+        result = subprocess.run([sys.executable, os.path.join(ROOT, 'scripts',
+                                 'check_range_consistency.py'), '--strict'], check=False)
+        if result.returncode:
+            print('[FAIL] 区间一致性严格检查失败，拒绝导出（失败清单见上）；确认需跳过时使用 --force。')
+            raise SystemExit(1)
 
     db = find_db()
     if not db:
@@ -417,7 +435,8 @@ def main():
     stats.append(('tracking_rules', len(s), len(s), ni, nd))
     total_ins += ni; total_del += nd
 
-    con = sqlite3.connect('file:' + ANALYTICS_DB + '?mode=ro', uri=True)
+    from check_range_consistency import connect_market
+    con = connect_market(ANALYTICS_DB)
     cur = con.cursor()
     con.executescript('BEGIN')
     per = fetch_per_stock(cur)

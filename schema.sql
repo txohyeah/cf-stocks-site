@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS stocks (
   pe_date TEXT DEFAULT '',
   ttm_buy_range TEXT DEFAULT '',           -- JSON 数组 [12, 18]
   buy_range_type TEXT DEFAULT 'pe',
+  range_case_id INTEGER,                   -- module_blocks.id：唯一生效主锚
+  range_method TEXT,                       -- pe/pb/ps/sotp/dcf
+  range_basis TEXT,                        -- JSON：分母/倍数/期间/scope/股本来源/required_profit/actual_profit
+  range_source TEXT,                       -- derived/manual/waiver
+  range_verified_at TEXT,                  -- ISO 8601 核验时间
+  range_stale_after TEXT,                  -- ISO 8601 失效时间
   tracked INTEGER NOT NULL DEFAULT 1,
   added_at TEXT DEFAULT ''
 );

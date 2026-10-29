@@ -75,8 +75,9 @@ def build_stocks() -> str:
             f"'{sql_escape(s.get('peDate', ''))}', "
             f"'{sql_escape('[]' if s.get('industryCat') == 'swing' else to_json_str(s.get('ttmBuyRange', [])))}', "
             f"'{sql_escape(s.get('buyRangeType', 'pe'))}', "
+            f"'manual', "
             f"{1 if s.get('tracked', True) else 0}, '{sql_escape(s.get('addedAt', ''))}')")
-    stmt = "INSERT OR REPLACE INTO stocks (code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type, tracked, added_at) VALUES\n" + ",\n".join(rows) + ";\n"
+    stmt = "INSERT OR REPLACE INTO stocks (code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type, range_source, tracked, added_at) VALUES\n" + ",\n".join(rows) + ";\n"
     return stmt
 
 

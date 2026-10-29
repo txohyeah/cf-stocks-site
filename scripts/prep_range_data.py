@@ -26,6 +26,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cf_d1 import find_db, execute_sql  # noqa: E402
+from check_range_consistency import connect_market  # noqa: E402
 
 STOCK_DB = '/home/application/stock-analytics/data/stock.db'
 ENV = '/home/application/stock-analytics/.env'
@@ -124,11 +125,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--codes', default='all')
     ap.add_argument('--json', default='')
+    ap.add_argument('--reverse-check', action='store_true', help='反推市值所需利润（亿元）与最新年报归母对比')
+    ap.add_argument('--multiple-cap', type=float, help='反推利润使用的显式 PE 上限（--reverse-check 时必填，不能使用 PS cap）')
     ap.add_argument('--rc-cache', default=os.path.join(HERE, '..', 'data', 'cache', 'rc_pool.json'))
     args = ap.parse_args()
+    if args.reverse_check and args.multiple_cap is None:
+        ap.error('--reverse-check requires explicit --multiple-cap (profit/PE basis)')
     codes = PENDING if args.codes == 'all' else [c.strip() for c in args.codes.split(',') if c.strip()]
 
-    cur = sqlite3.connect(STOCK_DB).cursor()
+    cur = connect_market(STOCK_DB).cursor()
+    if args.multiple_cap is not None and args.multiple_cap <= 0:
+        ap.error('--multiple-cap must be positive')
     D = cur.execute('SELECT MAX(trade_date) FROM daily_basic').fetchone()[0]
 
     out = {}
@@ -153,7 +160,7 @@ def main():
         fin = {}
         for end, ni, rev in cur.execute(
                 'SELECT end_date, n_income_attr_p, revenue FROM income WHERE report_type=\'1\' '
-                'AND ts_code=?', (code,)):
+                'AND ts_code=? ORDER BY end_date DESC, f_ann_date DESC', (code,)):
             if end not in fin and ni is not None:
                 fin[end] = dict(ni=round(ni / 1e8, 2), rev=round((rev or 0) / 1e8, 2))
         years = sorted(e for e in fin if e.endswith('1231'))
@@ -162,6 +169,15 @@ def main():
                          pe_ttm=pe, pb=pb, ps_ttm=ps, dv_ratio=dv, quantile=q,
                          annual={y: fin[y] for y in years[-4:]},
                          latest_periods={e: fin[e] for e in latest_q})
+        if args.reverse_check:
+            cap = args.multiple_cap
+            latest_annual = cur.execute("SELECT end_date,n_income_attr_p FROM income WHERE ts_code=? AND report_type='1' AND end_date LIKE '%1231' ORDER BY end_date DESC,f_ann_date DESC LIMIT 1", (code,)).fetchone()
+            actual = latest_annual[1]/1e8 if latest_annual and latest_annual[1] is not None else None
+            required = mv / 1e4 / cap if mv is not None else None
+            out[code]['reverse_check'] = dict(multiple_cap=cap, multiple_basis='explicit_profit_PE_cap', required_profit=required,
+                actual_profit=actual, actual_period=latest_annual[0] if latest_annual else None,
+                profit_unit='亿元', implied_multiple=mv/1e4/actual if actual else None,
+                required_actual_ratio=required/actual if actual and required is not None else None)
     # 站点模块里的预测原文
     try:
         db = find_db()
@@ -212,6 +228,8 @@ def main():
                                      for y, a in d['annual'].items()))
         print('   最新期：' + ' | '.join('%s 净利%s亿/营收%s亿' % (e, a['ni'], a['rev'])
                                       for e, a in sorted(d['latest_periods'].items())))
+        if d.get('reverse_check'):
+            print('   反向校验：' + json.dumps(d['reverse_check'], ensure_ascii=False))
         if d.get('rc'):
             print('   券商一致预期：' + ' | '.join(
                 '%sE %s亿(%d家, %s~%s)' % (y, a['med'], a['n'], a['lo'], a['hi']) for y, a in d['rc'].items()))

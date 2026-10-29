@@ -10,7 +10,7 @@
     --code 600114.SH --name 东睦股份 --sector 粉末冶金/MIM铰链 --category core \
     --tags "MIM铰链,折叠屏,软磁复合材料,AI算力电感" \
     --desc "四层筛子结论..." --pe 43.83 --pe-date 2026-08-31 \
-    --buy-range "[30, 40]" \
+    --buy-range "[30, 40]" --range-basis '{"denominator":"年报归母净利润","period":"2025"}' \
     --line "mim-foldable:leader:primary:MIM铰链/折叠屏结构件:国内 MIM 第一梯队…" \
     --rule "MIM收入增速:MIM 平台主营业务收入同比:转负:0-10%:>20% 放量"
 
@@ -126,6 +126,23 @@ def build_statements(a):
     if line_cats and len(line_cats) != len(line_parts):
         raise SystemExit('--line-cat 数量必须与 --line 一致')
     buy_range = '[]' if a.category == 'swing' else parse_buy_range(a.buy_range)
+    try:
+        range_values = json.loads(buy_range)
+    except (TypeError, ValueError):
+        raise SystemExit('--buy-range 必须为 JSON 数组或逗号分隔数字')
+    if not isinstance(range_values, list):
+        raise SystemExit('--buy-range 必须为 JSON 数组')
+    range_basis = (getattr(a, 'range_basis', '') or '').strip()
+    if range_values and not range_basis:
+        raise SystemExit('非空 --buy-range 必须提供 --range-basis（JSON 对象）')
+    if range_basis:
+        try:
+            basis = json.loads(range_basis)
+        except (TypeError, ValueError):
+            raise SystemExit('--range-basis 必须为 JSON 对象')
+        if not isinstance(basis, dict) or not basis:
+            raise SystemExit('--range-basis 必须为非空 JSON 对象')
+        range_basis = json.dumps(basis, ensure_ascii=False)
     statements = []
 
     def insert(table, columns, rows):
@@ -135,9 +152,9 @@ def build_statements(a):
         statements.append((f"INSERT INTO {table} ({columns}) VALUES {placeholders}",
                            [value for row in rows for value in row]))
 
-    insert('stocks', 'code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type, tracked, added_at', [[
+    insert('stocks', 'code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type, range_source, range_basis, tracked, added_at', [[
         a.code, a.name, a.sector, a.category, a.subtype or '', parse_tags(a.tags),
-        a.desc or '', a.pe, a.pe_date or '', buy_range, a.buy_range_type,
+        a.desc or '', a.pe, a.pe_date or '', buy_range, a.buy_range_type, 'manual', range_basis,
         1 if a.tracked else 0, a.added_at or '']])
     insert('industry_lines', 'stock_code, line_id, position, weight, lineCat, segment, note, sort_order', [
         [a.code, *parts[:3], line_cats[i] if line_cats else '', *parts[3:], i]
@@ -173,6 +190,7 @@ def main():
     ap.add_argument('--pe', type=float)
     ap.add_argument('--pe-date', default='')
     ap.add_argument('--buy-range', default='')
+    ap.add_argument('--range-basis', default='', help='手工估值带依据 JSON 对象；非空买点区间必填')
     ap.add_argument('--buy-range-type', default='pe', choices=BUY_RANGE_TYPES,
                     help='买点区间口径（默认 pe）；亏损/PE 失效用 pb 或 ps，绝对价用 price，前瞻用 pe-fwd，核心仓用 pe-core')
     ap.add_argument('--tracked', type=int, default=1)

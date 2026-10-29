@@ -4,7 +4,7 @@
 背景：站点每只票的「便宜线/贵线」应等于其估值模块档位表的「合理区」两端。
 历史上有三类错：①口径标错（数值是 A 口径、单位记成 B）②区间过期 ③对齐的是旧口径行。
 
-本脚本把模块档位表的合理区（无合理区则「低估线↔高估线」拼接）换算到站点口径后比对：
+本脚本把模块档位表的合理区换算到站点口径后比对；低估线↔高估线拼接仅作存疑诊断，不可派生：
     一致           0.85 ≤ 两项比率 ≤ 1.18
     站点偏高(假便宜) 任一比率 > 1.18  → 会把贵区当便宜区，危险
     站点偏保守      比率 < 0.85       → 只会少报便宜，不危险
@@ -31,7 +31,34 @@ sys.path.insert(0, HERE)
 import cf_d1  # noqa: E402
 
 STOCK_DB = '/home/application/stock-analytics/data/stock.db'
+FAIR_KEY = re.compile(r'合理市值|合理\s*(?:PS|PE)|合理价格|合理价', re.I)
+WAIVER_DIR = os.path.join(os.path.dirname(HERE), 'data', 'waivers')
 NUM = re.compile(r'(\d+(?:\.\d+)?)')
+
+
+def connect_market(path=STOCK_DB):
+    """Read-only SQLite; immutable fallback only when no WAL exists.
+
+    Some read-only sandboxes prohibit SQLite's rollback-mode sidecar creation.
+    Never ignore an existing WAL; callers should use a stable source snapshot.
+    """
+    from pathlib import Path
+    uri = Path(path).resolve().as_uri()
+    try:
+        conn = sqlite3.connect(uri + '?mode=ro', uri=True)
+        conn.execute('PRAGMA schema_version').fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        if 'conn' in locals():
+            conn.close()
+        if not Path(path).is_file() or Path(str(path) + '-wal').exists():
+            raise
+        conn = sqlite3.connect(uri + '?mode=ro&immutable=1', uri=True)
+        conn.execute('PRAGMA schema_version').fetchone()
+        if Path(str(path) + '-wal').exists():
+            conn.close()
+            raise sqlite3.OperationalError('WAL appeared; immutable fallback refused')
+        return conn
 
 
 def one(sql):
@@ -55,6 +82,71 @@ def unit_of(cell, key):
         # 档位表里的「亿」列 = 市值带（PS/PB 口径模块常只给市值 + 倍数两列）
         return 'mv'
     return None
+
+
+def parse_b_band(blocks):
+    """仅解析 B 类明确的合理锚；A/C/D 及含多组歧义数字的单元格不造数。"""
+    out = {}
+    span = r'(\d+(?:\.\d+)?)\s*[-–—~～至]\s*(\d+(?:\.\d+)?)'
+    for key, cells in blocks:
+        if not FAIR_KEY.search(key):
+            continue
+        for cell in cells:
+            text = str(cell)
+            # 同一单元格可同时给市值、价格；逐个带单位区间抽取，禁止混搭端点。
+            patterns = [
+                ('mv', span + r'\s*亿'),
+                ('price', span + r'\s*元'),
+                ('ps', r'(?:PS|市销率)\s*' + span + r'\s*(?:x|倍)?'),
+                ('pe', r'(?:PE|市盈率)\s*' + span + r'\s*(?:x|倍)?'),
+            ]
+            matches = []
+            for unit, pattern in patterns:
+                matches.extend((unit, float(m[0]), float(m[1]))
+                               for m in re.findall(pattern, text, re.I))
+            if not matches and cell != key:
+                unit = unit_of(text, key)
+                if re.search(r'合理\s*PS', key, re.I):
+                    unit = 'ps'
+                elif re.search(r'合理\s*PE', key, re.I):
+                    unit = 'pe'
+                elif '合理市值' in key:
+                    unit = 'mv'
+                elif re.search(r'合理价格|合理价', key):
+                    unit = 'price'
+                nums = NUM.findall(text)
+                if unit and len(nums) == 2 and re.search(span, text):
+                    matches = [(unit, float(nums[0]), float(nums[1]))]
+            for unit, lo, hi in matches:
+                if 0 < lo < hi:
+                    value = (lo, hi, 'B类明确合理锚')
+                    if unit in out and out[unit][:2] != value[:2]:
+                        return None  # 多个合理锚相冲突，交人工登记
+                    out[unit] = value
+    return out or None
+
+
+def apply_waiver(rec, directory=WAIVER_DIR):
+    """仅接受匹配当前完整 verdict 的显式审批，失效/格式错误不豁免。"""
+    path = os.path.join(directory, rec['code'] + '.json')
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path) as handle:
+            waiver = json.load(handle)
+        if not all(isinstance(waiver.get(k), str) and waiver[k].strip()
+                   for k in ('verdict', 'reason', 'approved_by', 'date')):
+            raise ValueError('四项审批字段必须是非空字符串')
+        if waiver['verdict'] != rec['verdict']:
+            raise ValueError('verdict 与当前判定不匹配')
+        from datetime import datetime
+        datetime.strptime(waiver['date'], '%Y-%m-%d')
+    except (ValueError, TypeError, OSError) as exc:
+        rec['waiver_error'] = str(exc)
+        return
+    rec['original_verdict'] = rec['verdict']
+    rec['waiver'] = waiver
+    rec['verdict'] = '✅一致(waiver)'
 
 
 def parse_band(blocks):
@@ -85,6 +177,7 @@ def parse_band(blocks):
             out[u] = (v['fair'][0], v['fair'][1], '合理区')
         elif 'lo' in v and 'hi' in v and v['hi'] > v['lo']:
             out[u] = (v['lo'], v['hi'], '低估↔高估拼接')
+    out.update(parse_b_band(blocks) or {})
     return out or None
 
 
@@ -105,6 +198,7 @@ def to_price(unit, lo, hi, price, pe, shares):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--json', default='')
+    ap.add_argument('--strict', action='store_true', help='任一非一致且无有效 waiver 的记录退出 1')
     a = ap.parse_args()
 
     stocks = one("SELECT code,name,category,ttm_buy_range,buy_range_type,pe_current FROM stocks "
@@ -125,11 +219,12 @@ def main():
         except Exception:
             continue
         blk = [(str(x[0]), [str(c) for c in x]) for x in rows
-               if isinstance(x, list) and re.search(r'合理区|低估区|高估区', str(x[0]))]
+               if isinstance(x, list) and x and (re.search(r'合理区|低估区|高估区', str(x[0]))
+                                               or FAIR_KEY.search(str(x[0])))]
         if blk:
             band_by.setdefault(r['stock_code'], []).extend(blk)
 
-    c = sqlite3.connect(STOCK_DB)
+    c = connect_market(STOCK_DB)
     last = c.execute('SELECT MAX(trade_date) FROM daily_basic').fetchone()[0]
     mkt = {r[0]: (r[1], r[2], r[3]) for r in c.execute(
         'SELECT ts_code,close,pb,total_mv FROM daily_basic WHERE trade_date=?', (last,))}
@@ -217,6 +312,13 @@ def main():
             rec['verdict'] = '⚠️站点无有效区间'
         res.append(rec)
 
+    c.close()
+    for rec in res:
+        picked = rec.get('pick')
+        if picked and rec['module'][picked][2] == '低估↔高估拼接':
+            rec['verdict'] += '(拼接,语义存疑)'
+        apply_waiver(rec)
+
     print('行情日期 %s ｜ 有档位表 %d 只 ｜ 模块自述 ttmBuyRange %d 只' % (
         last, len(band_by), len(stated)))
     print('%-11s %-8s %-6s %-16s %-18s %-16s %s' % (
@@ -235,9 +337,11 @@ def main():
             rec['code'], rec['name'][:8], rec['cat'][:6],
             '%s~%s/%s' % (rec['site'][0], rec['site'][1], rec['site_type']),
             '%s %s~%s%s' % (rec.get('pick', ''), mb[rec['pick']][0], mb[rec['pick']][1],
-                              '' if mb[rec['pick']][2] == '合理区' else '[拼]') if mb else '—',
+                              '[拼]' if mb[rec['pick']][2] == '低估↔高估拼接' else ('[B]' if mb[rec['pick']][2] == 'B类明确合理锚' else '')) if mb else '—',
             '%.2f~%.2f' % tuple(rec['expect']) if 'expect' in rec else '—',
             rec['verdict'], rec.get('ratio', '')))
+        if rec.get('waiver_error'):
+            print('  waiver 无效: ' + rec['waiver_error'])
     cnt = {}
     for rec in res:
         cnt[rec['verdict']] = cnt.get(rec['verdict'], 0) + 1
@@ -246,6 +350,9 @@ def main():
     if a.json:
         json.dump(dict(asof=last, rows=res), open(a.json, 'w'), ensure_ascii=False, indent=1)
         print('已写 %s' % a.json)
+
+    if a.strict and any(r['verdict'] not in ('✅一致', '✅一致(waiver)') for r in res):
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':
