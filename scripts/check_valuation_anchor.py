@@ -226,13 +226,20 @@ def check_stock(stock, blocks, market=None):
                 out.append(issue('E4', '疑似同源：%s 接近站点端点 %s' % (hit[0], band), 'yellow'))
     if band and any(b['module_key'] in ('risk', 'upgrade_downgrade') and re.search(r'✅\s*已触发', re.sub(r'[*_`]', '', text_of(payload(b)))) for b in blocks) and any(b.get('block_type') == 'callout' and payload(b).get('tone') == 'good' for b in val):
         out.append(issue('E5', '降级/风险 ✅ 已触发 + valuation tone=good + 非空区间'))
-    date = stock.get('pe_date') or ''
     try:
-        age = (datetime.date.today()-datetime.datetime.strptime(date.replace('-', ''), '%Y%m%d').date()).days
-        if age > 30:
-            out.append(issue('E6', 'pe_date=%s 已过期 %d 天' % (date, age), 'yellow'))
-    except ValueError:
-        pass
+        valid_pe = float(stock.get('pe_current') or 0) > 0
+    except (TypeError, ValueError):
+        valid_pe = False
+    if not valid_pe:
+        out.append(issue('E6', '无有效PE(亏损或缺失)', 'info'))
+    else:
+        date = stock.get('pe_date') or ''
+        try:
+            age = (datetime.date.today()-datetime.datetime.strptime(date.replace('-', ''), '%Y%m%d').date()).days
+            if age > 30:
+                out.append(issue('E6', 'pe_date=%s 已过期 %d 天' % (date, age), 'yellow'))
+        except ValueError:
+            pass
     if stock.get('range_verified_at') and stock.get('range_stale_after') and stock['range_verified_at'] > stock['range_stale_after']:
         out.append(issue('E6', 'range_verified_at > range_stale_after', 'yellow'))
     return [dict(r, code=stock['code'], name=stock.get('name', '')) for r in out]
@@ -289,12 +296,12 @@ def main():
                 peers = peers_cache[row[0]]
                 peer = (peers, peers.get(s['code']))
         results.extend(check_stock(s, [b for b in blocks if b['stock_code'] == s['code']], peer))
-    results.sort(key=lambda r: (r['severity'] != 'red', r['code'], r['check']))
+    results.sort(key=lambda r: ({'red': 0, 'yellow': 1, 'info': 2}.get(r['severity'], 3), r['code'], r['check']))
     document = dict(rows=results, counts=dict(Counter(r['severity'] for r in results)), unavailable=[] if market else ['E3'])
     if a.json != '-':
         print('严重度 | code | 检查 | 证据')
         for r in results:
-            print('%s | %s | %s | %s' % ('🔴' if r['severity']=='red' else '🟡', r['code'], r['check'], r['evidence']))
+            print('%s | %s | %s | %s' % ({'red': '🔴', 'yellow': '🟡', 'info': 'ℹ️'}.get(r['severity'], '?'), r['code'], r['check'], r['evidence']))
         print('汇总：' + json.dumps(document['counts'], ensure_ascii=False))
     if a.json:
         rendered = json.dumps(document, ensure_ascii=False, indent=2)

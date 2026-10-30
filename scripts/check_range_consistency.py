@@ -245,6 +245,10 @@ def main():
         mb = parse_band(band_by.get(code, [])) if code in band_by else None
         rec = dict(code=code, name=s['name'], cat=s['category'], site=[lo, hi], site_type=st,
                    stated=stated.get(code), module=mb)
+        if s['category'] == 'swing' and lo is None:
+            rec['verdict'] = '合规:swing不做估值'
+            res.append(rec)
+            continue
         if not mb:
             rec['verdict'] = '无档位表/无合理区'
             res.append(rec)
@@ -324,7 +328,7 @@ def main():
     print('%-11s %-8s %-6s %-16s %-18s %-16s %s' % (
         'code', 'name', 'cat', '站点区间', '模块带(原单位)', '应为(站点口径)', '判定'))
     print('-' * 140)
-    order = ['⚠️便宜线偏高(假便宜)', '⚠️站点无有效区间', '🔵便宜线偏严(保守)', '🔵贵线偏松(漏报高估)', '🔵贵线偏严', '✅一致', '无法换算', '无档位表/无合理区']
+    order = ['⚠️便宜线偏高(假便宜)', '⚠️站点无有效区间', '🔵便宜线偏严(保守)', '🔵贵线偏松(漏报高估)', '🔵贵线偏严', '✅一致', '无法换算', '无档位表/无合理区', '合规:swing不做估值']
     def rank(r):
         for i, v in enumerate(order):
             if r['verdict'].startswith(v):
@@ -337,7 +341,7 @@ def main():
             rec['code'], rec['name'][:8], rec['cat'][:6],
             '%s~%s/%s' % (rec['site'][0], rec['site'][1], rec['site_type']),
             '%s %s~%s%s' % (rec.get('pick', ''), mb[rec['pick']][0], mb[rec['pick']][1],
-                              '[拼]' if mb[rec['pick']][2] == '低估↔高估拼接' else ('[B]' if mb[rec['pick']][2] == 'B类明确合理锚' else '')) if mb else '—',
+                              '[拼]' if mb[rec['pick']][2] == '低估↔高估拼接' else ('[B]' if mb[rec['pick']][2] == 'B类明确合理锚' else '')) if mb and rec.get('pick') else '—',
             '%.2f~%.2f' % tuple(rec['expect']) if 'expect' in rec else '—',
             rec['verdict'], rec.get('ratio', '')))
         if rec.get('waiver_error'):
@@ -351,7 +355,7 @@ def main():
         json.dump(dict(asof=last, rows=res), open(a.json, 'w'), ensure_ascii=False, indent=1)
         print('已写 %s' % a.json)
 
-    if a.strict and any(r['verdict'] not in ('✅一致', '✅一致(waiver)') for r in res):
+    if a.strict and any(r['verdict'] not in ('✅一致', '✅一致(waiver)', '合规:swing不做估值') for r in res):
         raise SystemExit(1)
 
 
