@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
-"""只读估值主锚 E1–E6 检查；红灯退出 1。--site-db 可读本地备份快照。"""
+"""只读估值主锚 E1–E8 检查；红灯退出 1。--site-db 可读本地备份快照。"""
 import argparse
 import datetime
 import json
+import math
 import re
 import sqlite3
 from collections import Counter
 from check_range_consistency import one, STOCK_DB, connect_market
 
-MULT_CAP = {'汽车零部': 3, '汽车配件': 3, '元件': 3, '机械': 3, '家电': 3, '半导体': 8, '软件': 8}
+# 2026-10-30：1.2 给相对市场 20% 的正常带，2.0 以上标记放大假设，
+# 是审阅阈值而非公允价值结论。寒武纪 PS30/实际50.2921=0.5965，
+# 原行业 cap=8 却报红；禁止恢复行业 cap，也不能用粗行业分位替代。
+PS_NORMAL_RATIO = 1.2
+PS_AMPLIFIED_RATIO = 2.0
+# 1.5 在 E2 红线前先审口径：相对市场放大超过50%且存在分部线索，
+# 就必须声明分母。飞龙 PS10/实际4.3022=2.3244，缺省全公司漏掉分部风险。
+SCOPE_REVIEW_RATIO = 1.5
+# PE>100 的盈利收益率低于1%，小分母使PE敏感，仅作提示，不强制改锚；
+# 高PE也可能来自未来成长，不能像旧PS cap那样直接报红。
+# 例如精测PE约510仅提示；寒武纪的旧PS误报说明倍数阈值不能替代口径审计。
+PE_REVIEW_MULTIPLE = 100
+BRANCH_BUSINESS = re.compile(r'分部|液冷|AI\s*电源|半导体业务|机器人', re.I)
 RANGE = r'(\d+(?:\.\d+)?)\s*[-~～—–至]\s*(\d+(?:\.\d+)?)'
 YI = re.compile(RANGE + r'\s*亿')
 MULT = re.compile(r'(PS|PE)\s*(?:\([^)]*\))?\s*' + RANGE + r'\s*[x倍]?', re.I)
@@ -127,10 +140,6 @@ def check_e1(blocks, stock=None):
     return list({(r['check'], r['evidence']): r for r in out}.values())
 
 
-def multiple_cap(industry):
-    return next((cap for key, cap in MULT_CAP.items() if key in (industry or '')), 6)
-
-
 def percentile(values, p):
     values = sorted(values)
     pos = (len(values)-1)*p
@@ -174,8 +183,8 @@ def e2_scoped_texts(data):
     if match:
         return [(text, match[1], 'scope 显式%s（文本：%s）' % (match[1], match[0]))]
     # A mere mention of a division/option is not a scope declaration.
-    match = re.search(r'(?:^|[\n；;])\s*(?:(?:估值)?口径\s*[:：=]\s*(分部|期权)|((?:分部|期权))口径\s*[:：])', text)
-    if match and not re.search(r'全公司|公司整体|合计|总计', text):
+    match = re.search(r'(?:^|[\n；;])\s*(?:(?:估值)?口径\s*[:：=]\s*(全公司|分部|期权)|((?:全公司|分部|期权))口径\s*[:：])', text)
+    if match and ((match[1] or match[2]) == '全公司' or not re.search(r'全公司|公司整体|合计|总计', text)):
         scope = match[1] or match[2]
         return [(text, scope, 'scope 显式%s（文本：%s）' % (scope, match[0].strip()))]
     headers, rows = data.get('headers', []), data.get('rows', [])
@@ -198,16 +207,82 @@ def e2_scoped_texts(data):
     return [(text, '全公司', 'scope 缺省按全公司')]
 
 
-def check_stock(stock, blocks, market=None):
+def positive_number(value):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) and number > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def check_e2_e7_e8(blocks, actual=None):
+    """No I/O: use daily_basic actual multiples, never the E3 peer estimate.
+
+    PS compares to ps_ttm; PE compares to pe_ttm for E7. Dividing a PE by
+    a PS would itself mix denominators. E8 also uses pe_ttm, not pe_current.
+    """
+    actual = actual or {}
+    reference = {'PS': positive_number(actual.get('ps_ttm')),
+                 'PE': positive_number(actual.get('pe_ttm'))}
+    prepared, independent = [], set()
+    for block in blocks:
+        data = payload(block)
+        text = text_of(data)
+        found = multiples(text)
+        if found:
+            # Copied blocks do not constitute two independent business anchors.
+            independent.add(json.dumps(data, ensure_ascii=False, sort_keys=True))
+        prepared.append((block, data, text, found))
+    branch = len(independent) >= 2 or any(BRANCH_BUSINESS.search(text) for _, _, text, _ in prepared)
+    out = []
+    for block, data, _, _ in prepared:
+        for text, scope, scope_source in e2_scoped_texts(data):
+            found = multiples(text)
+            ps = [value for kind, value in found if kind == 'PS']
+            # Keep the existing whole-company boundary: a declared segment PS
+            # cannot be judged against the listed company's aggregate ps_ttm.
+            if ps and scope == '全公司':
+                if reference['PS'] is None:
+                    out.append(issue('E2', '缺实际 ps_ttm，无法对拍', 'info'))
+                else:
+                    value = max(ps)
+                    q = value / reference['PS']
+                    severity = 'info' if q <= PS_NORMAL_RATIO else ('yellow' if q <= PS_AMPLIFIED_RATIO else 'red')
+                    label = {'info': '正常', 'yellow': '成长溢价；需附分母口径、预测期及成长理由说明',
+                             'red': '放大假设；须核验分母口径及假设依据'}[severity]
+                    out.append(issue('E2', 'block %s | PS=%g | 实际ps_ttm=%g | q=%g | %s | %s' %
+                                     (block.get('id'), value, reference['PS'], q, scope_source, label),
+                                     severity, ps=value, actual_ps_ttm=reference['PS'], ratio=q,
+                                     scope=scope, scope_source=scope_source, block_id=block.get('id')))
+            if branch and '缺省按全公司' in scope_source:
+                for kind in ('PS', 'PE'):
+                    values = [value for name, value in found if name == kind]
+                    if not values or reference[kind] is None:
+                        continue
+                    value = max(values)
+                    q = value / reference[kind]
+                    if q > SCOPE_REVIEW_RATIO:
+                        # 分级（2026-10-30 韩立修正）：q>2 才够得上"疑似套错分母"，1.5-2 只是
+                        # 成长溢价档缺声明；一律报红会把 69 条溢价噪音压过 15 条 E2 真红（红灯疲劳）。
+                        amplified = q > PS_AMPLIFIED_RATIO
+                        msg = ('倍数未声明分母口径，疑似用分部倍数乘全公司营收' if amplified
+                               else '倍数高于市场且未声明分母口径（成长溢价档），建议补 scope 声明')
+                        out.append(issue('E7', '%s | block %s | %s=%g | 实际%s_ttm=%g | q=%g | %s' %
+                                         (msg, block.get('id'), kind, value, kind.lower(), reference[kind], q, scope_source),
+                                         'red' if amplified else 'yellow',
+                                         multiple_kind=kind, multiple=value, actual_multiple=reference[kind],
+                                         ratio=q, scope=scope, scope_source=scope_source, block_id=block.get('id')))
+    uses_pe = any(kind == 'PE' for _, _, _, found in prepared for kind, _ in found)
+    if reference['PE'] is not None and reference['PE'] > PE_REVIEW_MULTIPLE and uses_pe:
+        out.append(issue('E8', 'PE=%g>100，PE 锚可能失效，建议主锚改 PS（见 stocks.range_method）' % reference['PE'], 'info', pe_ttm=reference['PE']))
+    # Dict insertion order preserves the input order; no unordered set output.
+    return list({(r['check'], r['evidence']): r for r in out}.values())
+
+
+def check_stock(stock, blocks, market=None, actual=None):
     val = [b for b in blocks if b['module_key'] == 'valuation']
     out = check_e1(val, stock)
-    for b in val:
-        for text, scope, scope_source in e2_scoped_texts(payload(b)):
-            if scope == '全公司':
-                ps = [value for kind, value in multiples(text) if kind == 'PS']
-                cap = multiple_cap(stock.get('industry') or stock.get('sector'))
-                if any(value > cap for value in ps):
-                    out.append(issue('E2', 'block %s | PS=%g | cap=%g | %s' % (b.get('id'), max(ps), cap, scope_source), ps=max(ps), cap=cap, scope=scope, scope_source=scope_source, block_id=b.get('id')))
+    out.extend(check_e2_e7_e8(val, actual))
     if market is None:
         out.append(issue('E3', 'unknown：同行行情/行业数据不可用', 'yellow'))
     else:
@@ -251,6 +326,7 @@ def main():
     ap.add_argument('--codes', default='')
     ap.add_argument('--site-db', help='只读 SQLite 快照，缺省查询 D1')
     ap.add_argument('--stock-db', default=STOCK_DB)
+    ap.add_argument('--strict', action='store_true', help='兼容显式严格检查；与默认相同，有红灯退出1')
     ap.add_argument('--industry-self-test', action='store_true')
     a = ap.parse_args()
     market = None
@@ -282,6 +358,10 @@ def main():
     stocks = query('SELECT * FROM stocks ORDER BY code')
     blocks = query('SELECT b.*,m.stock_code,m.module_key FROM module_blocks b JOIN stock_modules m ON m.id=b.module_id')
     wanted = set(a.codes.split(',')) if a.codes else None
+    actuals = {}
+    if market:
+        for code, day, ps, pe in market.execute('SELECT ts_code,trade_date,ps_ttm,pe_ttm FROM daily_basic WHERE trade_date=(SELECT MAX(trade_date) FROM daily_basic)'):
+            actuals[code] = dict(trade_date=day, ps_ttm=ps, pe_ttm=pe)
     results, peers_cache = [], {}
     for s in stocks:
         if wanted and s['code'] not in wanted:
@@ -295,7 +375,7 @@ def main():
                     peers_cache[row[0]] = industry_ps(market, row[0])
                 peers = peers_cache[row[0]]
                 peer = (peers, peers.get(s['code']))
-        results.extend(check_stock(s, [b for b in blocks if b['stock_code'] == s['code']], peer))
+        results.extend(check_stock(s, [b for b in blocks if b['stock_code'] == s['code']], peer, actuals.get(s['code'])))
     results.sort(key=lambda r: ({'red': 0, 'yellow': 1, 'info': 2}.get(r['severity'], 3), r['code'], r['check']))
     document = dict(rows=results, counts=dict(Counter(r['severity'] for r in results)), unavailable=[] if market else ['E3'])
     if a.json != '-':
