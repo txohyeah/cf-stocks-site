@@ -251,7 +251,25 @@ function renderDiscipline(d) {
 function renderValuation(d) {
   const m = (d.modules || []).find(x => x.module_key === 'valuation' && x.visible !== 0);
   if (!m) return null;
+  // 2026-10-30 新增：估值主锚标签（range_method/basis 由「估值治理登记」写入 D1；
+  // 目的是让"这只票靠什么估值"在页面可见，避免再出现飞龙式多锚并存+不标主次）
+  const s = d.stock || {};
+  const ANCHOR_LB = { pe: 'PE', ps: 'PS', pb: 'PB', sotp: 'SOTP', dcf: 'DCF' };
+  let anchorHtml = '';
+  if (s.range_method) {
+    let denom = '', note = '';
+    try {
+      const b = typeof s.range_basis === 'string' ? JSON.parse(s.range_basis) : (s.range_basis || {});
+      denom = b.denominator || '';
+      note = b.note || '';
+    } catch (e) { /* 坏 JSON 不阻断渲染 */ }
+    const lb = ANCHOR_LB[s.range_method] || String(s.range_method).toUpperCase();
+    const vd = s.range_verified_at ? ` · 登记 ${esc(String(s.range_verified_at).slice(0,10))}` : '';
+    anchorHtml = `<div class="mc-head">🎯 估值主锚：<b>${esc(lb)}</b>${denom ? ` · ${esc(denom)}` : ''}<span class="kf">${vd}</span></div>`
+      + (note ? `<div style="color:var(--muted);font-size:12px;margin:0 14px 8px;line-height:1.7">${esc(note)}</div>` : '');
+  }
   return `<div class="module-card">
+    ${anchorHtml}
     <div class="mc-body">${(m.blocks || []).map(renderBlock).join('')}</div>
   </div>`;
 }

@@ -497,7 +497,7 @@ export default {
         const code = url.searchParams.get('code') || '';
         if (!code) return json({ error: '缺 code' }, 400);
         const stock = await env.DB.prepare(
-          'SELECT code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type FROM stocks WHERE code = ?'
+          'SELECT code, name, sector, category, subtype, tags, desc, pe_current, pe_date, ttm_buy_range, buy_range_type, range_method, range_basis, range_verified_at FROM stocks WHERE code = ?'
         ).bind(code).first();
         if (!stock) return json({ error: '不存在' }, 404);
         const lines = (await env.DB.prepare(
