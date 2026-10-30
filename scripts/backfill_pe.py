@@ -138,7 +138,11 @@ def classify_pe(current, latest, history, pe_date):
                 if len(trade_text) != 8:
                     continue
                 traded = datetime.strptime(trade_text, '%Y%m%d').date()
-                if (previous.is_finite() and abs(previous - old) <= Decimal('0.01')
+                # 容差取「相对 1% 或绝对 0.01」的较大者。pe_current 精度不一致（2 位/1 位/整数混存，
+                # 如 336.4 vs 336.4497），纯绝对 0.01 会把同源值误判成手工票（防 2026-10-30 假保护事故：
+                # 22 只相对差 ≤0.2% 的票被判 MANUAL，导致 pe_date 停在 45 天前）
+                tolerance = max(old * Decimal('0.01'), Decimal('0.01'))
+                if (previous.is_finite() and abs(previous - old) <= tolerance
                         and abs((traded - recorded_date).days) <= 7):
                     return 'SYNC'
             except (InvalidOperation, ValueError, TypeError):
