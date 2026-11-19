@@ -3,7 +3,7 @@
 
 用法：
   python3 scripts/sync_macro.py                        # 只生成 SQL 到 data/macro_sync.sql
-  python3 scripts/sync_macro.py --dry-run              # 离线打印 PMI 序列和生成的 SQL
+  python3 scripts/sync_macro.py --dry-run              # 离线打印 PMI、地产序列和生成的 SQL
   python3 scripts/sync_macro.py --exec                 # 生成并写入 D1（**默认增量**：只写变化的行）
   python3 scripts/sync_macro.py --diff                 # 只比对、打印哪几行变了（不写）
   python3 scripts/sync_macro.py --exec --full-write    # 跳过比对，全量重写（首次/修复用）
@@ -13,7 +13,7 @@
 
 三张表（DDL 见 schema.sql）：
   macro_calendar  数据发布日历（含未来排期）+ 参照系（同比/近 12 期分位/历年同期均值）——**全量 UPSERT**
-  macro_series    月度/季度序列（社融/货币/物价/GDP/PMI）——全量 UPSERT
+  macro_series    月度/季度序列（社融/货币/物价/GDP/PMI/地产）——增量 UPSERT
   macro_daily     日频（Shibor 隔夜/两融余额/北向净买）——默认近 30 天，--daily-full 才全量
 
 为什么日频默认只同步近 30 天：全量约 9.3k 行 ≈ 47 次 D1 API 调用，每天重灌没必要；
@@ -22,9 +22,9 @@
 一天跑十来次就撞 `code 7500`（当晚 21:50 实际发生，整条语句 FAIL）。而每天真正变化的
 只有个位数行 —— 增量后日常一次同步通常只写 0~几十行，写额度消耗降两个数量级。
 
-数据来源（均为 tushare，经 stock-analytics 落库，口径与坑见 stock-analytics/specs/macro-data.md）：
+数据来源（经 stock-analytics 落库，口径与坑见 stock-analytics/specs/macro-data.md）：
   macro_calendar ← eco_cal（实际/预期/上月 + 解析后的 surprise）
-  macro_series   ← sf_month / cn_m / cn_cpi / cn_ppi / cn_gdp / cn_pmi
+  macro_series   ← sf_month / cn_m / cn_cpi / cn_ppi / cn_gdp / cn_pmi（Tushare）/ cn_realestate / cn_house_price（国家统计局）
   macro_daily    ← shibor / margin / moneyflow_hsgt
 """
 import argparse
@@ -79,6 +79,31 @@ PMI_INDICATORS = {
     'pmi020200': '非制造业新订单指数',
     'pmi030000': '综合PMI产出指数',
 }
+REALESTATE_INDICATORS = {
+    'investment_ytd': ('房地产开发投资累计值', '亿元'),
+    'investment_ytd_yoy': ('房地产开发投资累计同比', '%'),
+    'construction_area_ytd': ('房屋施工面积累计值', '万平方米'),
+    'construction_area_ytd_yoy': ('房屋施工面积累计同比', '%'),
+    'starts_area_ytd': ('房屋新开工面积累计值', '万平方米'),
+    'starts_area_ytd_yoy': ('房屋新开工面积累计同比', '%'),
+    'completion_area_ytd': ('房屋竣工面积累计值', '万平方米'),
+    'completion_area_ytd_yoy': ('房屋竣工面积累计同比', '%'),
+    'sales_area_ytd': ('新建商品房销售面积累计值', '万平方米'),
+    'sales_area_ytd_yoy': ('新建商品房销售面积累计同比', '%'),
+    'sales_amount_ytd': ('新建商品房销售额累计值', '亿元'),
+    'sales_amount_ytd_yoy': ('新建商品房销售额累计同比', '%'),
+    'funds_ytd': ('房地产开发企业到位资金累计值', '亿元'),
+    'funds_ytd_yoy': ('房地产开发企业到位资金累计同比', '%'),
+    'for_sale_area_end': ('商品房待售面积月末值', '万平方米'),
+    'for_sale_area_end_yoy': ('商品房待售面积月末同比', '%'),
+}
+HOUSE_PRICE_INDICATORS = {
+    'new_yoy_index': '70城等权平均新房价格同比',
+    'new_mom_index': '70城等权平均新房价格环比',
+    'used_yoy_index': '70城等权平均二手房价格同比',
+    'used_mom_index': '70城等权平均二手房价格环比',
+}
+PROPERTY_INDICATORS = tuple(name for name, _ in REALESTATE_INDICATORS.values()) + tuple(HOUSE_PRICE_INDICATORS.values())
 DAILY_COLS = ['trade_date', 'indicator', 'value', 'unit']
 
 
@@ -210,6 +235,22 @@ def series_rows(conn):
             for indicator, value in zip(PMI_INDICATORS.values(), values):
                 if value is not None:
                     out.append((month, indicator, round(float(value), 2), '点'))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cn_realestate'").fetchone():
+        columns = ', '.join(REALESTATE_INDICATORS)
+        for month, *values in conn.execute(f'SELECT month, {columns} FROM cn_realestate ORDER BY month'):
+            for (indicator, unit), value in zip(REALESTATE_INDICATORS.values(), values):
+                if value is not None:
+                    out.append((month, indicator, float(value), unit))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cn_house_price'").fetchone():
+        aggregates = ', '.join(
+            f'ROUND(AVG({column}) - 100, 2), COUNT({column})' for column in HOUSE_PRICE_INDICATORS
+        )
+        for month, *values in conn.execute(f'SELECT month, {aggregates} FROM cn_house_price GROUP BY month ORDER BY month'):
+            for indicator, value, city_count in zip(HOUSE_PRICE_INDICATORS.values(), values[::2], values[1::2]):
+                if city_count < 70:
+                    print(f'[warn] {month} {indicator}：{city_count}/70 个城市有值', file=sys.stderr)
+                if value is not None:
+                    out.append((month, indicator, value, '%'))
     return out
 
 
@@ -632,7 +673,7 @@ def insert_stmts(table, cols, rows, conflict_cols):
 # 做法：写之前先 SELECT 回读 D1 现值，只把**内容不同**的行生成 SQL；
 #   - 回读成本：~1.3 万行读 / 次，对 500 万行/日的读额度是零头
 #   - 无变化时一条 SQL 都不发（0 行写消耗），也会跳过 exec
-#   - 回读失败（网络/权限）时**退化为全量写入**，宁可多写不可漏写
+#   - 回读失败（网络/权限）时，地产序列跳过本轮写入，其余按原全量回退
 # 注意：D1 被绕过 sync_macro 直接改过（手工 SQL / 备份恢复）也能被这个比对发现并纠正，
 # 因为基准是 D1 的实际内容，不是本地快照。
 # 只参与比对屏蔽、不参与写入的列。
@@ -674,6 +715,10 @@ def diff_rows(db, table, cols, rows, key_cols):
     ok, exist, _m, err = cf_d1.execute_sql(db, f'SELECT {", ".join(cols)} FROM {table}')
     if not ok:
         print(f'  [增量] {table}: 回读失败 → 退化为全量写入（' + json.dumps(err, ensure_ascii=False)[:120] + '）')
+        if table == 'macro_series':
+            indicator_idx = cols.index('indicator')
+            rows = [row for row in rows if row[indicator_idx] not in PROPERTY_INDICATORS]
+            print('  [增量] macro_series: 地产序列回读失败，本轮跳过写入')
         return rows, 0
     idx = [cols.index(k) for k in key_cols]
     cmp_idx = [i for i, c in enumerate(cols) if c not in IGNORE_COLS]
@@ -744,7 +789,7 @@ def verify(db):
 
 def main():
     ap = argparse.ArgumentParser(description='宏观数据同步 → D1')
-    ap.add_argument('--dry-run', action='store_true', help='离线生成并打印 SQL 和 PMI 序列')
+    ap.add_argument('--dry-run', action='store_true', help='离线生成并打印 SQL、PMI 和地产序列')
     ap.add_argument('--exec', action='store_true', help='写入 D1（默认只生成 SQL）')
     ap.add_argument('--diff', action='store_true',
                     help='只做增量比对并打印变化行（不写 D1）——排查"到底什么变了"用')
@@ -817,6 +862,12 @@ def main():
         print(f'  PMI {len(latest_pmi)} 条序列')
         for indicator, (month, value) in latest_pmi.items():
             print(f'  {indicator} {month} {value:.2f} 点')
+        property_counts = dict.fromkeys(PROPERTY_INDICATORS, 0)
+        for _, indicator, _, _ in series:
+            if indicator in property_counts:
+                property_counts[indicator] += 1
+        for indicator, count in property_counts.items():
+            print(f'  {indicator} {count} 行')
         print('\n'.join(stmts))
 
     if args.diff and not args.exec:
