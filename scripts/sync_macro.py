@@ -3,6 +3,7 @@
 
 用法：
   python3 scripts/sync_macro.py                        # 只生成 SQL 到 data/macro_sync.sql
+  python3 scripts/sync_macro.py --dry-run              # 离线打印 PMI 序列和生成的 SQL
   python3 scripts/sync_macro.py --exec                 # 生成并写入 D1（**默认增量**：只写变化的行）
   python3 scripts/sync_macro.py --diff                 # 只比对、打印哪几行变了（不写）
   python3 scripts/sync_macro.py --exec --full-write    # 跳过比对，全量重写（首次/修复用）
@@ -12,7 +13,7 @@
 
 三张表（DDL 见 schema.sql）：
   macro_calendar  数据发布日历（含未来排期）+ 参照系（同比/近 12 期分位/历年同期均值）——**全量 UPSERT**
-  macro_series    月度/季度序列（社融/货币/物价/GDP）——全量 UPSERT
+  macro_series    月度/季度序列（社融/货币/物价/GDP/PMI）——全量 UPSERT
   macro_daily     日频（Shibor 隔夜/两融余额/北向净买）——默认近 30 天，--daily-full 才全量
 
 为什么日频默认只同步近 30 天：全量约 9.3k 行 ≈ 47 次 D1 API 调用，每天重灌没必要；
@@ -23,7 +24,7 @@
 
 数据来源（均为 tushare，经 stock-analytics 落库，口径与坑见 stock-analytics/specs/macro-data.md）：
   macro_calendar ← eco_cal（实际/预期/上月 + 解析后的 surprise）
-  macro_series   ← sf_month / cn_m / cn_cpi / cn_ppi / cn_gdp
+  macro_series   ← sf_month / cn_m / cn_cpi / cn_ppi / cn_gdp / cn_pmi
   macro_daily    ← shibor / margin / moneyflow_hsgt
 """
 import argparse
@@ -66,6 +67,18 @@ REF_YOY_TOL_DAYS = 35  # 去年同期按数据月份匹配失败时，退化为�
 REF_AVG_YEARS = 5      # 历年同期均值回溯年数
 REF_AVG_MIN = 3        # 至少匹配到几年才给均值
 SERIES_COLS = ['month', 'indicator', 'value', 'unit']
+PMI_INDICATORS = {
+    'pmi010000': '制造业PMI',
+    'pmi010400': '制造业生产指数',
+    'pmi010500': '制造业新订单指数',
+    'pmi010600': '制造业供应商配送时间指数',
+    'pmi010700': '制造业原材料库存指数',
+    'pmi010800': '制造业从业人员指数',
+    'pmi011400': '制造业产成品库存指数',
+    'pmi020100': '非制造业商务活动指数',
+    'pmi020200': '非制造业新订单指数',
+    'pmi030000': '综合PMI产出指数',
+}
 DAILY_COLS = ['trade_date', 'indicator', 'value', 'unit']
 
 
@@ -164,7 +177,7 @@ def calendar_rows(conn):
 
 
 def series_rows(conn):
-    """把 5 张月度序列表拍成 (month, indicator, value, unit) 长表。
+    """把月度和季度序列表拍成 (month, indicator, value, unit) 长表。
 
     指标命名保持中文可读，页面直接显示；单位随指标固定。
     """
@@ -191,6 +204,12 @@ def series_rows(conn):
     for quarter, gdp in conn.execute('SELECT quarter, gdp_yoy FROM cn_gdp ORDER BY quarter'):
         if gdp is not None:
             out.append((quarter, 'GDP同比', float(gdp), '%'))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cn_pmi'").fetchone():
+        columns = ', '.join(PMI_INDICATORS)
+        for month, *values in conn.execute(f'SELECT month, {columns} FROM cn_pmi ORDER BY month'):
+            for indicator, value in zip(PMI_INDICATORS.values(), values):
+                if value is not None:
+                    out.append((month, indicator, round(float(value), 2), '点'))
     return out
 
 
@@ -725,6 +744,7 @@ def verify(db):
 
 def main():
     ap = argparse.ArgumentParser(description='宏观数据同步 → D1')
+    ap.add_argument('--dry-run', action='store_true', help='离线生成并打印 SQL 和 PMI 序列')
     ap.add_argument('--exec', action='store_true', help='写入 D1（默认只生成 SQL）')
     ap.add_argument('--diff', action='store_true',
                     help='只做增量比对并打印变化行（不写 D1）——排查"到底什么变了"用')
@@ -733,6 +753,8 @@ def main():
     ap.add_argument('--daily-full', action='store_true', help='日频全量（首次上线用；默认近 30 天）')
     ap.add_argument('--out', default=OUT, help=f'SQL 输出路径（默认 {OUT}）')
     args = ap.parse_args()
+    if args.dry_run and (args.exec or args.diff):
+        ap.error('--dry-run 与 --exec/--diff 不能同时使用')
 
     since = '00000000' if args.daily_full else (datetime.now() - timedelta(days=DAILY_LOOKBACK_DAYS)).strftime('%Y%m%d')
     conn = connect()
@@ -788,6 +810,14 @@ def main():
     print(f'  日历 {len(cal)} 行（其中未来排期 {sum(1 for r in cal if r[0] > now[:10].replace("-", ""))} 行）'
           f' ｜ 序列 {len(series)} 行 ｜ 日频 {len(daily)} 行（since={since}）｜ 条件变量 {len(cond)} 条')
     print(f'  当前定性：{regime[0]}')
+
+    if args.dry_run:
+        latest_pmi = {indicator: (month, value) for month, indicator, value, unit in series
+                      if unit == '点'}
+        print(f'  PMI {len(latest_pmi)} 条序列')
+        for indicator, (month, value) in latest_pmi.items():
+            print(f'  {indicator} {month} {value:.2f} 点')
+        print('\n'.join(stmts))
 
     if args.diff and not args.exec:
         for table, _cols, rows, keys in plan:
