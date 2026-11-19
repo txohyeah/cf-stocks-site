@@ -228,6 +228,58 @@ function renderMoney(d) {
       资金面取日频数据，北向为 20 日滚动累计。</p>`;
 }
 
+function renderCycle(d) {
+  const states = d.cycle || [], triggers = d.cycle_triggers || [], logs = d.cycle_log || [];
+  if (!states.length && !triggers.length && !logs.length) {
+    return '<p class="mc-note">暂无数据（等待首次同步）</p>';
+  }
+
+  const layers = [
+    ['kondratieff', '①', '康波（长波）'],
+    ['capacity', '②', '产能周期'],
+    ['supercycle', '③', '超级周期'],
+    ['oscillation', '④', '涛动']
+  ];
+  const parseRows = json => {
+    try {
+      const rows = JSON.parse(json || '[]');
+      return Array.isArray(rows) ? rows.filter(row => row && typeof row === 'object') : [];
+    } catch (e) { return []; }
+  };
+  const cards = layers.map(([layer, ordinal, name]) => {
+    const state = states.find(row => row.layer === layer);
+    const title = `${ordinal} ${name}`;
+    if (!state) return kpiCard(title, '—', '暂无数据');
+
+    const confidence = num(Math.min(100, Math.max(0, Number(state.confidence) || 0)), 0);
+    const evidence = parseRows(state.evidence_json).slice(0, 3);
+    const alternatives = parseRows(state.alternatives_json)
+      .map(row => `${esc(row.phase)} ${num(row.prob, 0)}%`).join(' · ');
+    return kpiCard(title, esc(state.phase), `
+      <div>置信度 ${confidence}%</div>
+      <div class="mc-cycle-track"><div class="mc-cycle-fill" style="width:${confidence}%"></div></div>
+      ${state.verdict_text ? `<div>${esc(state.verdict_text)}</div>` : ''}
+      ${evidence.length ? `<ul class="mc-cycle-list">${evidence.map(row => `<li>${esc(row.label)}：${esc(row.reading)}</li>`).join('')}</ul>` : ''}
+      ${alternatives ? `<div>备选 ${alternatives}</div>` : ''}`);
+  });
+  const triggerRows = triggers.map(row => {
+    const armed = Number(row.armed) === 1;
+    return `<li class="cond-status k-${armed ? 'bad' : 'gap'}">${armed ? '🔴' : '⚪'} ${esc(row.text)}${row.reading ? ` · ${esc(row.reading)}` : ''}</li>`;
+  });
+  const logRows = logs.slice(0, 8).map(row => {
+    const name = layers.find(([layer]) => layer === row.layer)?.[2] || row.layer;
+    return `<tr><td class="d">${esc(row.log_date)}</td><td>${esc(name)}</td><td>${esc(row.change_text)}</td><td>${esc(row.reason)}</td></tr>`;
+  });
+  return `<div class="mc-grid">${cards.join('')}</div>
+    <h4 class="mc-cycle-heading">改判触发器</h4>
+    ${triggerRows.length ? `<ul class="mc-cycle-triggers">${triggerRows.join('')}</ul>` : '<p class="mc-note">暂无触发器</p>'}
+    <h4 class="mc-cycle-heading">纠偏记录</h4>
+    ${logRows.length ? `<table class="mc-table"><thead><tr><th>日期</th><th>层</th><th>改了什么</th><th>理由</th></tr></thead>
+      <tbody>${logRows.join('')}</tbody></table>` : '<p class="mc-note">暂无纠偏记录</p>'}
+    <p class="mc-note">康波看技术与主导产业更替，产能周期看投资扩张与出清，超级周期看大宗商品供需，涛动看长波中的阶段性起伏。
+      概率表示状态归属置信度，不是胜率。数据每周更新，触发器亮灯时必须改判。</p>`;
+}
+
 /* ---------- 🧭 框架条件变量体检（文章《产业投资框架》第 1 节定义） ---------- */
 const COND_ICON = { ok: '✅', warn: '⏳', bad: '❌', gap: '⛔', hike: '🔺', info: 'ℹ️' };
 function renderFramework(d) {
@@ -488,6 +540,8 @@ async function load() {
   document.getElementById('mc-body').innerHTML = `
     <div class="mc-panel mc-panel-regime"><h3>🧭 当前宏观定性 <span class="muted" style="font-size:12px">先看结论：短期＝框架现在处在哪一层（自动判定，变化才留档）；长期＝本轮通道的终点与终点位移（手工锚，随 SEP/FOMC 更新）</span></h3>
       ${renderRegime(d)}</div>
+    <div class="mc-panel mc-panel-cycle"><h3>🌊 长波四层状态 <span class="muted" style="font-size:12px">背景层·周更｜只定方向与仓位上限，不定节奏；与上方「当前宏观定性」冲突时以当期层为准</span></h3>
+      ${renderCycle(d)}</div>
     <div class="mc-panel mc-panel-cond"><h3>🩺 框架条件变量体检 <span class="muted" style="font-size:12px">7 条框架条件逐条对账（每条都在回答"什么情况下上面这个判断是错的"）+ 1 条长期锚（ℹ️ 信息行，不参与判定）</span></h3>
       ${renderFramework(d)}</div>
     <div class="mc-panel mc-panel-note" id="mc-notes"><h3>📝 解读笔记 <span class="muted" style="font-size:12px">有数据发布时才写（模型撰写，带时间戳）——每次宏观分析的结论都在这</span></h3>

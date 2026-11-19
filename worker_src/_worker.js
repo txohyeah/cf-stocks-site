@@ -389,12 +389,31 @@ async function apiMacro(env) {
     ).all()).results;
   } catch (e) { industries = []; }
 
+  // 9) 长波四层状态卡（外部周更脚本写入；表可能尚未建立 → 容错）
+  let cycle = [], cycleTriggers = [], cycleLog = [];
+  try {
+    cycle = (await env.DB.prepare(
+      'SELECT layer, layer_name, phase, confidence, alternatives_json, evidence_json, verdict_text, as_of, sort_order, updated_at ' +
+      'FROM macro_cycle_state ORDER BY sort_order'
+    ).all()).results;
+  } catch (e) { cycle = []; }
+  try {
+    cycleTriggers = (await env.DB.prepare(
+      'SELECT trigger_key, layer, text, armed, reading, sort_order FROM macro_cycle_trigger ORDER BY sort_order'
+    ).all()).results;
+  } catch (e) { cycleTriggers = []; }
+  try {
+    cycleLog = (await env.DB.prepare(
+      'SELECT log_date, layer, change_text, reason, created_at FROM macro_cycle_log ORDER BY log_date DESC, created_at DESC LIMIT 8'
+    ).all()).results;
+  } catch (e) { cycleLog = []; }
+
   const asOf = (await env.DB.prepare(
     'SELECT (SELECT MAX(date) FROM macro_calendar WHERE value IS NOT NULL) cal, ' +
     '(SELECT MAX(month) FROM macro_series) ser, (SELECT MAX(trade_date) FROM macro_daily) dly'
   ).first()) || {};
 
-  const payload = { ok: true, today, as_of: asOf, latest, surprises, series, daily, upcoming, conditions, notes, regime, industries };
+  const payload = { ok: true, today, as_of: asOf, latest, surprises, series, daily, upcoming, conditions, notes, regime, industries, cycle, cycle_triggers: cycleTriggers, cycle_log: cycleLog };
   macroCache = {payload, fetched_at:Date.now()};
   return macroResponse(payload, 'miss');
 }

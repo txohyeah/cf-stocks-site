@@ -519,3 +519,12 @@ body.dark { --on-accent: #151e29; }
 .markdown code { color: var(--accent); }
 .risk-low .rh-item-val { color: var(--green); }
 .risk-high .rh-item-val { color: var(--red); }
+
+.mc-cycle-track { height: 5px; margin: 4px 0 8px; overflow: hidden; border-radius: 4px; background: var(--border); }
+.mc-cycle-fill { height: 100%; background: var(--accent); }
+.mc-cycle-list { margin: 6px 0; padding-inline-start: 18px; }
+.mc-cycle-heading { margin: 12px 0 6px; font-size: 13px; }
+.mc-cycle-triggers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; margin: 0; padding: 0; list-style: none; }
+.mc-cycle-triggers .k-bad { color: var(--red); }
+.mc-cycle-triggers .k-gap { color: var(--muted); }
+@media (max-width: 540px) { .mc-cycle-triggers { grid-template-columns: minmax(0, 1fr); } }

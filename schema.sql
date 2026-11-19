@@ -279,3 +279,37 @@ CREATE TABLE IF NOT EXISTS login_rate_limits (
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_industry_lines_line_id ON industry_lines(line_id);
+
+-- 长波四层状态卡（涛动周期论）：由外部周更脚本写入，前端只读。
+-- layer: kondratieff 康波 / capacity 产能周期 / supercycle 超级周期 / oscillation 涛动
+CREATE TABLE IF NOT EXISTS macro_cycle_state (
+  layer TEXT PRIMARY KEY,
+  layer_name TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  confidence INTEGER NOT NULL DEFAULT 0,
+  alternatives_json TEXT DEFAULT '[]',
+  evidence_json TEXT DEFAULT '[]',
+  verdict_text TEXT DEFAULT '',
+  as_of TEXT DEFAULT '',
+  sort_order INTEGER DEFAULT 0,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS macro_cycle_trigger (
+  trigger_key TEXT PRIMARY KEY,
+  layer TEXT NOT NULL,
+  text TEXT NOT NULL,
+  armed INTEGER DEFAULT 0,
+  reading TEXT DEFAULT '',
+  sort_order INTEGER DEFAULT 0,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS macro_cycle_log (
+  log_date TEXT NOT NULL,
+  layer TEXT DEFAULT '',
+  change_text TEXT DEFAULT '',
+  reason TEXT DEFAULT '',
+  created_at TEXT,
+  PRIMARY KEY (log_date, layer, change_text)
+);
