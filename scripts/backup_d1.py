@@ -33,6 +33,10 @@ TABLES = [
     'risk_checks',
     'macro_calendar', 'macro_series', 'macro_daily',
     'macro_conditions', 'macro_industry_state', 'macro_notes',
+    # 2026-11-21 补：长波四层状态卡（b4572bd 建表时清单未同步，导致 11-20、11-21 两次
+    #    cron 被 check_coverage 拦下，备份断 2 天）。macro_cycle_log 是人工写的宏观定性
+    #    纠偏记录，丢了不可再生；state/trigger 由外部周更脚本写，一起备省得再漏。
+    'macro_cycle_state', 'macro_cycle_trigger', 'macro_cycle_log',
 ]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # projects/stocks-site
