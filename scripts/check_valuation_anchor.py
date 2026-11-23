@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读估值主锚 E1–E8 检查；红灯退出 1。--site-db 可读本地备份快照。"""
+"""只读估值主锚 E1–E11 检查；红灯退出 1。--site-db 可读本地备份快照。"""
 import argparse
 import datetime
 import json
@@ -164,29 +164,125 @@ def industry_ps(conn, industry):
     return out
 
 
-def multiples(text):
-    """Extract explicit PS/PE multiples, including comparator and postfix forms."""
+def multiple_hits(text, legacy=False):
+    """Yield the original match, metric, and both endpoints."""
     num = r'(\d+(?:\.\d+)?)'
     sep = r'[-~～—–至]'
-    prefix = re.compile(r'(?<![A-Za-z])(PS|PE)(?![A-Za-z])\s*(?:\([^)]*\))?\s*[<>≤≥≈=：:]*\s*' + num + r'(?:\s*' + sep + r'\s*' + num + r')?\s*[x倍]?', re.I)
-    postfix = re.compile(num + r'(?:\s*' + sep + r'\s*' + num + r')?\s*[x倍]\s*(PS|PE)(?![A-Za-z])', re.I)
-    return [(m[1].upper(), max(float(m[2]), float(m[3] or m[2]))) for m in prefix.finditer(text)] + [(m[3].upper(), max(float(m[1]), float(m[2] or m[1]))) for m in postfix.finditer(text)]
+    metric = r'(PS|PE)(?![A-Za-z])'
+    qualifier = r'(?:\([^)]*\))?'
+    comparator = r'[<>≤≥≈=：:]*'
+    if not legacy:
+        qualifier = r'(?:\([^\n)]*\)|（[^\n）]*）)?'
+        comparator = r'[<>＜＞≤≥≈~=：:]*'
+    space = r'\s*' if legacy else r'[^\S\r\n]*'
+    values = num + '(?:' + space + sep + space + num + ')?'
+    prefix = re.compile(r'(?<![A-Za-z])' + metric + space + qualifier + space
+                        + comparator + space + values + space + r'[x倍]?', re.I)
+    postfix = re.compile(values + space + '[x倍]' + space
+                         + metric + ('' if legacy else qualifier), re.I)
+    prefixes = [(m, m[1], m[2], m[3]) for m in prefix.finditer(text)]
+    suffixes = [(m, m[3], m[1], m[2]) for m in postfix.finditer(text)]
+    if not legacy:
+        brackets = re.compile(r'(?<![A-Za-z])' + metric + space + r'\[' + space + num
+                              + space + '[,，]' + space + num + space + r'\]', re.I)
+        prefixes.extend((m, m[1], m[2], m[3]) for m in brackets.finditer(text))
+        # A postfix parse can reuse the number from the preceding PE/PS claim.
+        prefix_ends = {m.end() for m, _, _, _ in prefixes}
+        suffixes = [hit for hit in suffixes
+                    if not any(hit[0].start() < end <= hit[0].end() for end in prefix_ends)]
+    for match, metric_name, first, second in prefixes + suffixes:
+        lo, hi = sorted((float(first), float(second or first)))
+        yield match, metric_name.upper(), lo, hi
 
 
-def e2_scoped_texts(data):
+def multiples(text):
+    """Extract explicit PS/PE multiples with the original grouping semantics."""
+    return [(name, hi) for _, name, _, hi in multiple_hits(text, legacy=True)]
+
+
+SENTENCE_BREAK = re.compile(r'[。；;！？!?\r\n]|(?<!\d)\.|\.(?!\d)')
+FORECAST = re.compile(r'(?<![0-9])(?:20)?\d{2}E(?![A-Za-z0-9])|预测|年化|远期|前瞻|\bforward\b', re.I)
+PRICE = re.compile(r'(?<![\d.\-~～—–至])(\d+(?:\.\d+)?)\s*元(?![/／]\s*[吨股])')
+TTM_MARK = re.compile(r'(?:PE|PS)\s*[(（]\s*TTM\s*[)）]', re.I)
+
+
+def multiple_context(text, match):
+    start = text.rfind('\n', 0, match.start()) + 1
+    end = text.find('\n', match.end())
+    line = text[start:] if end < 0 else text[start:end]
+    left = text[max(start, match.start()-80):match.start()]
+    right = text[match.end():min(start+len(line), match.end()+80)]
+    if '|' not in line and '\t' not in line:
+        left = SENTENCE_BREAK.split(left)[-1]
+        right = SENTENCE_BREAK.split(right)[0]
+    # The site's plain-text risk blocks put this heading on its own line.
+    previous_start = text.rfind('\n', 0, start - 1) + 1 if start else 0
+    heading = text[previous_start:start].strip().rstrip('：:')
+    if heading == '风险提示' and match.start() - previous_start <= 80:
+        left = heading + ' ' + left
+    return left + match[0] + right, len(left)
+
+
+def forecast_denominator(context, metric):
+    label = r'营收|营业收入|收入' if metric == 'PS' else r'归母(?:净利润?)?|净利润?|盈利|利润'
+    number = r'(\d+(?:\.\d+)?)'
+    bounds = re.compile(r'(?:' + label + r')(?!率)[^\d。；;|→⇒×=，,]{0,12}(?:\|\s*)?'
+                        + number + r'(?:\s*(?:亿(?:元)?)?\s*[-~～—–至]\s*'
+                        + number + r')?\s*亿(?!美元|港元|欧元)')
+    out = []
+    for m in bounds.finditer(context):
+        left = context[max(0, m.start() - 12):m.start()]
+        if re.search(r'TTM\s*$', left, re.I):
+            continue
+        lo, hi = sorted((float(m[1]), float(m[2] or m[1])))
+        if lo > 0:
+            out.append((m, lo, hi))
+    return out
+
+
+def classify_multiple(context, offset, claim, metric):
+    """Classify a multiple in the sentence or row returned by multiple_context."""
+    if '风险提示' in context and re.search(r'透支|失真|PE\s*[(（]\s*TTM\s*[)）]\s*是谷底', context, re.I):
+        return 'risk', '风险提示中的透支或谷底倍数'
+    if re.search(r'作废|失真|不具参考性|仅作情绪温度计|TTM\s*口径滞后显贵', context):
+        return 'void', '原文提示倍数作废或口径失真'
+    if re.search(r'不适用\s*' + re.escape(claim), context, re.I):
+        return 'void', '原文明确排除该倍数'
+    if re.search(r'可上修至|乐观|悲观|若[^。；;|]*则|情景', context):
+        return 'scenario', '情景假设'
+    # “处合理区” reports a position; “合理 PE 35-45x” sets a band.
+    target_context = context.replace('处合理区', '处')
+    if (PRICE.search(context) and TTM_MARK.search(claim) and 'x' in claim.lower()
+            and re.search(r'当前|现价|处|分位|位置', context)
+            and not re.search(r'合理|目标|上修|给|档|建仓|区间上沿', target_context)):
+        return 'snapshot', '含现价和带 x 的 TTM 倍数，描述当时估值位置'
+    if FORECAST.search(context) or (
+            re.search(r'给\s*$', context[:offset])
+            and 'x' in claim.lower() and forecast_denominator(context, metric)):
+        return 'forward', '含预测期、前瞻措辞或给倍数及预测分母'
+    if TTM_MARK.search(claim) or re.search(r'合理|高估|低估|建仓|周期股|目标|给', context):
+        return 'anchor_ttm', '显式 TTM 或区间措辞'
+    return 'undefined', '缺口径线索，沿用原倍数规则'
+
+
+def e2_scoped_texts(data, legacy=True):
     """Resolve scope inside this block; partition explicit segment tables by row."""
     text = text_of(data)
+    context_text = text
+    if not legacy and data.get('rows'):
+        # Preserve the original scope detection and give each claim its own row.
+        context_text = text_of(dict(data, rows='\n'.join(text_of(row) for row in data['rows'])))
     scope = data.get('scope')
     if scope in ('全公司', '分部', '期权'):
-        return [(text, scope, 'scope 显式%s（data_json.scope）' % scope)]
+        return [(context_text, scope, 'scope 显式%s（data_json.scope）' % scope)]
     match = re.search(r'''scope\s*[:=：]\s*['"]?(全公司|分部|期权)''', text)
     if match:
-        return [(text, match[1], 'scope 显式%s（文本：%s）' % (match[1], match[0]))]
+        return [(context_text, match[1], 'scope 显式%s（文本：%s）' % (match[1], match[0]))]
     # A mere mention of a division/option is not a scope declaration.
     match = re.search(r'(?:^|[\n；;])\s*(?:(?:估值)?口径\s*[:：=]\s*(全公司|分部|期权)|((?:全公司|分部|期权))口径\s*[:：])', text)
     if match and ((match[1] or match[2]) == '全公司' or not re.search(r'全公司|公司整体|合计|总计', text)):
         scope = match[1] or match[2]
-        return [(text, scope, 'scope 显式%s（文本：%s）' % (scope, match[0].strip()))]
+        return [(context_text, scope, 'scope 显式%s（文本：%s）' % (scope, match[0].strip()))]
     headers, rows = data.get('headers', []), data.get('rows', [])
     segment_header = bool(headers and re.fullmatch(r'板块|分部|业务板块|业务分部', str(headers[0]).strip()))
     # A named business-value column plus a separate 主业 base identifies
@@ -201,10 +297,12 @@ def e2_scoped_texts(data):
             result.append((row_text, scope, 'scope 显式%s（表头=%s；行=%s）' % (scope, '/'.join(map(str, headers)), text_of(row[0]) if isinstance(row, list) and row else row_text)))
         # Preserve non-table claims: never let a segment header exempt prose.
         extra = {k:v for k,v in data.items() if k not in ('headers', 'rows')}
-        if multiples(text_of(extra)):
-            result.append((text_of(extra), '全公司', 'scope 缺省按全公司（表格外文本）'))
+        extra_text = text_of(extra)
+        has_multiple = multiples(extra_text) if legacy else next(multiple_hits(extra_text), None)
+        if has_multiple:
+            result.append((extra_text, '全公司', 'scope 缺省按全公司（表格外文本）'))
         return result
-    return [(text, '全公司', 'scope 缺省按全公司')]
+    return [(context_text, '全公司', 'scope 缺省按全公司')]
 
 
 def positive_number(value):
@@ -215,7 +313,101 @@ def positive_number(value):
         return None
 
 
-def check_e2_e7_e8(blocks, actual=None):
+def check_snapshot(context, metric, multiple, actual, **details):
+    close = positive_number(actual.get('close'))
+    market_value = positive_number(actual.get('total_mv'))
+    actual_multiple = positive_number(actual.get(metric.lower() + '_ttm'))
+    price_match = PRICE.search(context)
+    price = positive_number(price_match[1]) if price_match else None
+    if not actual_multiple or not multiple or not price:
+        return None
+    if metric == 'PE':
+        # 股价 / PE is EPS, on the same per-share basis for both dates.
+        if not close:
+            return None
+        implied, current = price / multiple, close / actual_multiple
+    else:
+        # A dated snapshot often uses the compact “价格 / 市值 / PS” notation.
+        cap = re.search(r'(?:(?:总)?市值\s*[:：]?\s*|元\s*/\s*)(\d+(?:\.\d+)?)\s*亿'
+                        r'|(\d+(?:\.\d+)?)\s*亿\s*(?:总)?市值', context)
+        shares = positive_number(actual.get('total_share'))
+        if not market_value or (not cap and not shares):
+            return None
+        snapshot_value = float(cap[1] or cap[2]) if cap else price * shares / 1e4
+        implied, current = snapshot_value / multiple, market_value / 1e4 / actual_multiple
+    deviation = abs(implied - current) / current
+    if deviation <= .30 or math.isclose(deviation, .30, rel_tol=0, abs_tol=1e-12):
+        return None
+
+    price_deviation = abs(price - close) / close if close else None
+    same_price = (price_deviation is not None and price_deviation < .10
+                  and not math.isclose(price_deviation, .10, rel_tol=0, abs_tol=1e-12))
+    if same_price:
+        evidence = '同一价位但分母差 %.1f%%，疑似快照抄错 | block %s' % (deviation * 100, details['block_id'])
+    else:
+        evidence = '快照已过期 | block %s | %s 隐含分母=%g | 今日=%g | 偏差=%.1f%%' % (
+            details['block_id'], metric, implied, current, deviation * 100)
+    return issue('E9', evidence, 'yellow' if same_price else 'info',
+                 implied_ttm_denominator=implied, actual_ttm_denominator=current,
+                 deviation=deviation, price_deviation=price_deviation, **details)
+
+
+def forecast_report_evidence(context, denominator, upper, metric, report, block_id):
+    """Compare an annual estimate to the latest consolidated YTD for that year."""
+    if not report:
+        return None
+    end_date, revenue, attributable_profit = report
+    end_date = str(end_date)
+    actual = positive_number(revenue if metric == 'PS' else attributable_profit)
+    if actual is None or actual / 1e8 <= upper or not re.fullmatch(r'20\d{6}', end_date):
+        return None
+
+    # Attach the nearest preceding forecast year to the named input. An
+    # unlabelled year or a different fiscal year cannot disprove the forecast.
+    left = re.split(r'[，,；;。→⇒]', context[:denominator.start()])[-1]
+    years = re.findall(r'(?<![0-9])(20\d{2}|\d{2})\s*(?:E(?![A-Za-z0-9])|年)', left, re.I)
+    if not years or years[-1][-2:] != end_date[2:4]:
+        return None
+    qualifier = left + denominator[0]
+    if re.search(r'扣非|经调整|调整后|分部|期权|年化|半年|季度|前三季|[HQ][1-4]|[1-4][HQ]|\d\s*月|累计',
+                 qualifier, re.I):
+        return None
+    return '预测分母已被报表证伪 | block %s | 预测全年 %g 亿 | 已披露累计 %g 亿（end_date=%s）' % (
+        block_id, upper, actual / 1e8, end_date)
+
+
+def check_forward(context, offset, claim, metric, lo, hi, actual, scope, **details):
+    candidates = forecast_denominator(context, metric)
+    if not candidates:
+        return issue('E10', 'forward 锚缺预测分母，待核 | block %s | %s'
+                     % (details['block_id'], claim), 'info', **details)
+    if scope != '全公司':
+        return issue('E10', 'forward 锚 | block %s | scope 显式%s，按该口径复核'
+                     % (details['block_id'], scope), 'info', **details)
+    # Use the nearest named input of the right unit (profit for PE, sales for PS).
+    denominator, denom_lo, denom_hi = min(candidates, key=lambda entry: min(
+        abs(entry[0].start() - offset - len(claim)), abs(entry[0].end() - offset)))
+    interval = (lo * denom_lo, hi * denom_hi)
+    details.update(forecast_denominator_yi=(denom_lo, denom_hi), implied_market_value_yi=interval)
+    contradicted = forecast_report_evidence(
+        context, denominator, denom_hi, metric, actual.get('income_report'), details['block_id'])
+    market_value = positive_number(actual.get('total_mv'))
+    if market_value and interval[0]:
+        current = market_value / 1e4
+        # A quote inside the interval has zero deviation.
+        nearest = max(interval[0], min(current, interval[1]))
+        deviation = abs(current - nearest) / nearest
+        details.update(actual_market_value_yi=current, deviation=deviation)
+        evidence = ('forward 锚 | block %s | %s | 预测分母 %g-%g 亿 | 隐含市值 %g-%g 亿'
+                    ' | 今日市值 %g 亿 | 偏差 %.1f%%') % (
+                        details['block_id'], claim, denom_lo, denom_hi, *interval, current,
+                        deviation * 100)
+    else:
+        evidence = 'forward 锚缺可比市值或有效倍数，待核 | block %s | %s' % (details['block_id'], claim)
+    return issue('E10', contradicted or evidence, 'yellow' if contradicted else 'info', **details)
+
+
+def check_e2_e7_e8(blocks, actual=None, legacy=False, kind_counts=None):
     """No I/O: use daily_basic actual multiples, never the E3 peer estimate.
 
     PS compares to ps_ttm; PE compares to pe_ttm for E7. Dividing a PE by
@@ -236,8 +428,32 @@ def check_e2_e7_e8(blocks, actual=None):
     branch = len(independent) >= 2 or any(BRANCH_BUSINESS.search(text) for _, _, text, _ in prepared)
     out = []
     for block, data, _, _ in prepared:
-        for text, scope, scope_source in e2_scoped_texts(data):
-            found = multiples(text)
+        for text, scope, scope_source in e2_scoped_texts(data, legacy=legacy):
+            if legacy:
+                found = multiples(text)
+            else:
+                found = []
+                for match, metric, lo, hi in multiple_hits(text):
+                    context, offset = multiple_context(text, match)
+                    claim = match[0].strip()
+                    kind, reason = classify_multiple(context, offset, claim, metric)
+                    if kind_counts is not None:
+                        kind_counts[kind] += 1
+                    if kind in ('anchor_ttm', 'undefined'):
+                        found.append((metric, hi))
+                        continue
+                    details = dict(block_id=block.get('id'), kind=kind, reason=reason,
+                                   multiple_kind=metric)
+                    if kind == 'snapshot':
+                        if scope == '全公司':
+                            row = check_snapshot(context, metric, hi, actual, **details)
+                            if row:
+                                out.append(row)
+                    elif kind == 'forward':
+                        out.append(check_forward(context, offset, claim, metric, lo, hi, actual, scope, **details))
+                    else:
+                        out.append(issue('E11', '%s | block %s | %s'
+                                         % (reason, block.get('id'), claim), 'info', **details))
             ps = [value for kind, value in found if kind == 'PS']
             # Keep the existing whole-company boundary: a declared segment PS
             # cannot be judged against the listed company's aggregate ps_ttm.
@@ -279,10 +495,10 @@ def check_e2_e7_e8(blocks, actual=None):
     return list({(r['check'], r['evidence']): r for r in out}.values())
 
 
-def check_stock(stock, blocks, market=None, actual=None):
+def check_stock(stock, blocks, market=None, actual=None, legacy=False, kind_counts=None):
     val = [b for b in blocks if b['module_key'] == 'valuation']
     out = check_e1(val, stock)
-    out.extend(check_e2_e7_e8(val, actual))
+    out.extend(check_e2_e7_e8(val, actual, legacy=legacy, kind_counts=kind_counts))
     if market is None:
         out.append(issue('E3', 'unknown：同行行情/行业数据不可用', 'yellow'))
     else:
@@ -326,6 +542,7 @@ def main():
     ap.add_argument('--codes', default='')
     ap.add_argument('--site-db', help='只读 SQLite 快照，缺省查询 D1')
     ap.add_argument('--stock-db', default=STOCK_DB)
+    ap.add_argument('--legacy', action='store_true', help='使用原 E2/E7 倍数对拍规则')
     ap.add_argument('--strict', action='store_true', help='兼容显式严格检查；与默认相同，有红灯退出1')
     ap.add_argument('--industry-self-test', action='store_true')
     a = ap.parse_args()
@@ -360,9 +577,26 @@ def main():
     wanted = set(a.codes.split(',')) if a.codes else None
     actuals = {}
     if market:
-        for code, day, ps, pe in market.execute('SELECT ts_code,trade_date,ps_ttm,pe_ttm FROM daily_basic WHERE trade_date=(SELECT MAX(trade_date) FROM daily_basic)'):
-            actuals[code] = dict(trade_date=day, ps_ttm=ps, pe_ttm=pe)
+        columns = ['ts_code', 'trade_date', 'ps_ttm', 'pe_ttm']
+        if not a.legacy:
+            daily_columns = {row[1] for row in market.execute('PRAGMA table_info(daily_basic)')}
+            columns.extend(name for name in ('close', 'total_mv', 'total_share') if name in daily_columns)
+        sql = 'SELECT %s FROM daily_basic WHERE trade_date=(SELECT MAX(trade_date) FROM daily_basic)'
+        for row in market.execute(sql % ','.join(columns)):
+            actuals[row[0]] = dict(zip(columns[1:], row[1:]))
+    income_sql = None
+    income_columns = set()
+    if market and not a.legacy:
+        income_columns = {row[1] for row in market.execute('PRAGMA table_info(income)')}
+        if {'ts_code', 'report_type', 'end_date'} <= income_columns:
+            metrics = [name if name in income_columns else 'NULL' for name in ('revenue', 'n_income_attr_p')]
+            order = ['end_date DESC'] + [name + ' DESC' for name in ('f_ann_date', 'ann_date')
+                                         if name in income_columns]
+            income_sql = ("SELECT end_date,%s FROM income WHERE ts_code=? AND report_type='1' "
+                          "ORDER BY %s LIMIT 1") % (','.join(metrics), ','.join(order))
     results, peers_cache = [], {}
+    kind_counts = None if a.legacy else Counter(dict.fromkeys(
+        ('snapshot', 'anchor_ttm', 'forward', 'scenario', 'void', 'risk', 'undefined'), 0))
     for s in stocks:
         if wanted and s['code'] not in wanted:
             continue
@@ -372,12 +606,24 @@ def main():
             if row and row[0]:
                 s['industry'] = row[0]
                 if row[0] not in peers_cache:
-                    peers_cache[row[0]] = industry_ps(market, row[0])
+                    peer_columns = {'ts_code', 'report_type', 'end_date', 'revenue', 'f_ann_date'}
+                    peers_cache[row[0]] = (industry_ps(market, row[0])
+                                           if a.legacy or peer_columns <= income_columns else {})
                 peers = peers_cache[row[0]]
                 peer = (peers, peers.get(s['code']))
-        results.extend(check_stock(s, [b for b in blocks if b['stock_code'] == s['code']], peer, actuals.get(s['code'])))
+        if income_sql:
+            try:
+                report = market.execute(income_sql, (s['code'],)).fetchone()
+            except sqlite3.Error:
+                report = None
+            if report:
+                actuals.setdefault(s['code'], {})['income_report'] = report
+        results.extend(check_stock(s, [b for b in blocks if b['stock_code'] == s['code']], peer, actuals.get(s['code']),
+                                   legacy=a.legacy, kind_counts=kind_counts))
     results.sort(key=lambda r: ({'red': 0, 'yellow': 1, 'info': 2}.get(r['severity'], 3), r['code'], r['check']))
     document = dict(rows=results, counts=dict(Counter(r['severity'] for r in results)), unavailable=[] if market else ['E3'])
+    if kind_counts is not None:
+        document['multiple_kind_counts'] = dict(kind_counts)
     if a.json != '-':
         print('严重度 | code | 检查 | 证据')
         for r in results:
