@@ -37,7 +37,8 @@ from datetime import datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from paths import STOCK_ANALYTICS_DB  # noqa: E402  （本机私有路径，不入版本控制）
+from paths import MACRO_DB  # noqa: E402  （本机私有路径，不入版本控制）
+STOCK_ANALYTICS_DB = os.environ.get('STOCK_ANALYTICS_DB') or MACRO_DB
 
 OUT = os.path.join(ROOT, 'data', 'macro_sync.sql')
 BATCH = 100  # D1 单条语句有长度上限（SQLITE_TOOBIG），分批
@@ -104,6 +105,14 @@ HOUSE_PRICE_INDICATORS = {
     'used_mom_index': '70城等权平均二手房价格环比',
 }
 PROPERTY_INDICATORS = tuple(name for name, _ in REALESTATE_INDICATORS.values()) + tuple(HOUSE_PRICE_INDICATORS.values())
+# 进出口（2026-12-08 新增）：源 cn_trade_summary（单月总量，**千美元**口径 `*_usd_k`）+ cn_trade_detail（分项，人民币亿元）
+# 本地表多 note/fetched_at 两列，D1 只要最小集合（source_url 留着当溯源链接）。
+# ⚠️ 2026-12-08 更正：原列名 `*_usd_wan` 单位标错，实为千美元；上游已 RENAME COLUMN 为 `*_usd_k`。
+TRADE_SUM_COLS = ['month', 'export_usd_k', 'import_usd_k', 'trade_balance_usd_k',
+                  'export_yoy', 'import_yoy', 'export_ytd_usd_k', 'import_ytd_usd_k',
+                  'export_ytd_yoy', 'import_ytd_yoy', 'updated_at']
+TRADE_DET_COLS = ['month', 'stat_type', 'dimension', 'item', 'flow', 'value_cny_yi',
+                  'value_yoy', 'qty', 'qty_unit', 'qty_yoy', 'source_url', 'updated_at']
 DAILY_COLS = ['trade_date', 'indicator', 'value', 'unit']
 
 
@@ -252,6 +261,36 @@ def series_rows(conn):
                 if value is not None:
                     out.append((month, indicator, value, '%'))
     return out
+
+
+def trade_rows(conn):
+    """进出口两张表（2026-12-08 新增）。表可能尚未建（旧库/未同步的投影）→ 返回空，不让整条同步失败。
+
+    summary：单月总量，海关口径，单位为**千美元**（源表 export_usd_k；1 亿美元 = 1e5 千美元）。
+    detail ：分项（贸易方式/重点商品/主要伙伴），人民币亿元 + 可选的实物量（qty/qty_unit）。
+    """
+    summary, detail = [], []
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cn_trade_summary'").fetchone():
+        for row in conn.execute(
+                'SELECT month, export_usd_k, import_usd_k, trade_balance_usd_k, export_yoy, import_yoy, '
+                'export_ytd_usd_k, import_ytd_usd_k, export_ytd_yoy, import_ytd_yoy '
+                'FROM cn_trade_summary ORDER BY month'):
+            month, *vals = row
+            summary.append([month] + [None if v is None else float(v) for v in vals])
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cn_trade_detail'").fetchone():
+        for row in conn.execute(
+                'SELECT month, stat_type, dimension, item, flow, value_cny_yi, value_yoy, '
+                'qty, qty_unit, qty_yoy, source_url FROM cn_trade_detail '
+                'ORDER BY month, stat_type, dimension, item, flow'):
+            month, stat_type, dimension, item, flow, val, yoy, qty, unit, qty_yoy, url = row
+            detail.append([month, stat_type, dimension, item, flow,
+                           None if val is None else float(val),
+                           None if yoy is None else float(yoy),
+                           None if qty is None else float(qty),
+                           unit,
+                           None if qty_yoy is None else float(qty_yoy),
+                           url])
+    return summary, detail
 
 
 def daily_rows(conn, since):
@@ -764,6 +803,10 @@ def verify(db):
          'SELECT COUNT(DISTINCT indicator) n, MAX(month) latest FROM macro_series'),
         ('macro_daily 指标数与最新日期',
          'SELECT COUNT(DISTINCT indicator) n, MAX(trade_date) latest FROM macro_daily'),
+        ('macro_trade_summary 月份数与最新月',
+         'SELECT COUNT(*) n, MAX(month) latest FROM macro_trade_summary'),
+        ('macro_trade_detail 行数与最新月',
+         'SELECT COUNT(*) n, MAX(month) latest FROM macro_trade_detail'),
         ('macro_conditions 条件数与状态分布',
          'SELECT COUNT(*) n, GROUP_CONCAT(status_kind) kinds FROM macro_conditions'),
         ('参照系覆盖（有实际值的行中已算出分位/同比的行数）',
@@ -806,7 +849,10 @@ def main():
     cal = calendar_rows(conn)
     series = series_rows(conn)
     daily = daily_rows(conn, since)
+    trade_sum, trade_det = trade_rows(conn)
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    trade_sum = [r + [now] for r in trade_sum]   # updated_at：页面显示"数据更新于"
+    trade_det = [r + [now] for r in trade_det]
     cond = condition_rows(conn, now)   # 条件变量体检（依赖 now 作 updated_at）
     ind = industry_rows(conn, now)     # 宏观 → 产业 传导（规则表 scripts/macro_industry.json）
     regime = regime_text(conn, cond, now)   # 当前定性（要读 analytics 连接 → 必须在 close 之前算）
@@ -819,6 +865,9 @@ def main():
         ('macro_calendar', CAL_COLS, cal, ['date', 'time', 'event']),
         ('macro_series', SERIES_COLS, series, ['month', 'indicator']),
         ('macro_daily', DAILY_COLS, daily, ['trade_date', 'indicator']),
+        ('macro_trade_summary', TRADE_SUM_COLS, trade_sum, ['month']),
+        ('macro_trade_detail', TRADE_DET_COLS, trade_det,
+         ['month', 'stat_type', 'dimension', 'item', 'flow']),
         ('macro_conditions', COND_COLS, cond, ['cond_key']),
         ('macro_industry_state', IND_COLS, ind, ['industry_id']),
     ]
@@ -835,7 +884,7 @@ def main():
         plan = [(t, c, diff_rows(db, t, c, r, k)[0], k) for t, c, r, k in plan]
         print('[增量比对] 本次需写 %d 行（全量需 %d 行）'
               % (sum(len(r) for _t, _c, r, _k in plan),
-                 len(cal) + len(series) + len(daily) + len(cond) + len(ind)))
+                 len(cal) + len(series) + len(daily) + len(trade_sum) + len(trade_det) + len(cond) + len(ind)))
     else:
         plan = [(t, c, r, k) for t, c, r, k in plan]
 
@@ -853,7 +902,8 @@ def main():
             f.write('-- 本次无变化行，无需写入\n')
     print(f'SQL 已写出：{args.out}（{len(stmts)} 条语句）')
     print(f'  日历 {len(cal)} 行（其中未来排期 {sum(1 for r in cal if r[0] > now[:10].replace("-", ""))} 行）'
-          f' ｜ 序列 {len(series)} 行 ｜ 日频 {len(daily)} 行（since={since}）｜ 条件变量 {len(cond)} 条')
+          f' ｜ 序列 {len(series)} 行 ｜ 日频 {len(daily)} 行（since={since}）'
+          f' ｜ 贸易总量 {len(trade_sum)} 行 / 分项 {len(trade_det)} 行 ｜ 条件变量 {len(cond)} 条')
     print(f'  当前定性：{regime[0]}')
 
     if args.dry_run:

@@ -331,6 +331,23 @@ async function apiMacro(env) {
     'SELECT month, indicator, value, unit FROM macro_series WHERE month >= ? ORDER BY month'
   ).bind(seriesFrom).all()).results;
 
+  // 3b) 进出口（2026-12-08 新增）：单月总量 + 最新月分项。表可能尚未建立 → 容错为空
+  const trade = { summary: [], detail: [] };
+  try {
+    trade.summary = (await env.DB.prepare(
+      'SELECT month, export_usd_k, import_usd_k, trade_balance_usd_k, export_yoy, import_yoy, ' +
+      'export_ytd_usd_k, import_ytd_usd_k, export_ytd_yoy, import_ytd_yoy, updated_at ' +
+      'FROM macro_trade_summary ORDER BY month DESC LIMIT 24'
+    ).all()).results;
+  } catch (e) { trade.summary = []; }
+  try {
+    trade.detail = (await env.DB.prepare(
+      'SELECT month, stat_type, dimension, item, flow, value_cny_yi, value_yoy, qty, qty_unit, qty_yoy, source_url ' +
+      'FROM macro_trade_detail WHERE month = (SELECT MAX(month) FROM macro_trade_detail) ' +
+      "ORDER BY CASE dimension WHEN 'trade_mode' THEN 0 WHEN 'goods' THEN 1 WHEN 'partner' THEN 2 ELSE 3 END, item, flow"
+    ).all()).results;
+  } catch (e) { trade.detail = []; }
+
   // 4) 日频序列（8 个指标，各取最近 260 个交易日 —— 页面最长的图是 250 点，多取无益）
   //    ⚠️ 2026-09-16 改：不要改回 ROW_NUMBER 窗口函数。D1 免费版按「扫过的行」计读额度，
   //    窗口函数在 400 天窗口上实测一次读 16,537 行（加索引反而更差，它会同时扫索引+表）；
@@ -408,12 +425,21 @@ async function apiMacro(env) {
     ).all()).results;
   } catch (e) { cycleLog = []; }
 
-  const asOf = (await env.DB.prepare(
-    'SELECT (SELECT MAX(date) FROM macro_calendar WHERE value IS NOT NULL) cal, ' +
-    '(SELECT MAX(month) FROM macro_series) ser, (SELECT MAX(trade_date) FROM macro_daily) dly'
-  ).first()) || {};
+  let asOf = {};
+  try {
+    asOf = (await env.DB.prepare(
+      'SELECT (SELECT MAX(date) FROM macro_calendar WHERE value IS NOT NULL) cal, ' +
+      '(SELECT MAX(month) FROM macro_series) ser, (SELECT MAX(trade_date) FROM macro_daily) dly, ' +
+      '(SELECT MAX(month) FROM macro_trade_detail) trd'
+    ).first()) || {};
+  } catch (e) {   // macro_trade_detail 尚未建表时，退回老三样（防的是新表上线前的过渡期 500）
+    asOf = (await env.DB.prepare(
+      'SELECT (SELECT MAX(date) FROM macro_calendar WHERE value IS NOT NULL) cal, ' +
+      '(SELECT MAX(month) FROM macro_series) ser, (SELECT MAX(trade_date) FROM macro_daily) dly'
+    ).first()) || {};
+  }
 
-  const payload = { ok: true, today, as_of: asOf, latest, surprises, series, daily, upcoming, conditions, notes, regime, industries, cycle, cycle_triggers: cycleTriggers, cycle_log: cycleLog };
+  const payload = { ok: true, today, as_of: asOf, latest, surprises, series, daily, trade, upcoming, conditions, notes, regime, industries, cycle, cycle_triggers: cycleTriggers, cycle_log: cycleLog };
   macroCache = {payload, fetched_at:Date.now()};
   return macroResponse(payload, 'miss');
 }

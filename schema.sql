@@ -313,3 +313,37 @@ CREATE TABLE IF NOT EXISTS macro_cycle_log (
   created_at TEXT,
   PRIMARY KEY (log_date, layer, change_text)
 );
+
+-- 进出口（2026-12-08 新增）：单月总量（海关口径，**千美元** `*_usd_k`）+ 分项（人民币亿元）
+--   单位：1 亿美元 = 1e5 千美元；页面按 1e5 换算亿美元（上游 2026-12-08 由 *_usd_wan 改名）
+-- 源：stock-analytics cn_trade_summary / cn_trade_detail（海关总署月度快讯解析入库）
+-- stat_type：month=单月 / ytd=累计；dimension：trade_mode=贸易方式 / commodity=重点商品 / partner=主要伙伴
+CREATE TABLE IF NOT EXISTS macro_trade_summary (
+  month TEXT PRIMARY KEY,
+  export_usd_k REAL,
+  import_usd_k REAL,
+  trade_balance_usd_k REAL,
+  export_yoy REAL,
+  import_yoy REAL,
+  export_ytd_usd_k REAL,
+  import_ytd_usd_k REAL,
+  export_ytd_yoy REAL,
+  import_ytd_yoy REAL,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS macro_trade_detail (
+  month TEXT NOT NULL,
+  stat_type TEXT NOT NULL,
+  dimension TEXT NOT NULL,
+  item TEXT NOT NULL,
+  flow TEXT NOT NULL,
+  value_cny_yi REAL,
+  value_yoy REAL,
+  qty REAL,
+  qty_unit TEXT,
+  qty_yoy REAL,
+  source_url TEXT,
+  updated_at TEXT,
+  PRIMARY KEY (month, stat_type, dimension, item, flow)
+);

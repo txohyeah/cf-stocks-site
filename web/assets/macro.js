@@ -521,6 +521,54 @@ function renderFunding(d) {
   </div>`;
 }
 
+/* ---------- 进出口（海关口径，2026-12-08 新增）---------- */
+const TRADE_DIM = { trade_mode: '贸易方式', goods: '重点商品', partner: '主要伙伴', entity: '企业类型' };
+const TRADE_FLOW = { total: '', export: '出口', import: '进口' };
+function renderTrade(d) {
+  const t = d.trade || {}, sum = t.summary || [];
+  if (!sum.length) return '<p class="empty-sm">暂无海关进出口数据（等待月度快讯入库）</p>';
+  const cur = sum[0], prev = sum[1];
+  // 源列为**千美元**口径（`*_usd_k`，东财 EXIT_BASE 原值）；1 亿美元 = 1e5 千美元。
+  // 2026-12-08 实测：202610 出口 412,330,272.8 千美元 = 4123.3 亿美元，与人民币口径 2.79 万亿对得上。
+  // 大额自动升位到万亿，避免卡片里「亿美元」折行
+  const usd = v => {
+    if (v == null) return '—';
+    const yi = v / 1e5;
+    return yi >= 1e4 ? num(yi / 1e4, 2) + ' 万亿美元' : num(yi, 1) + ' 亿美元';
+  };
+  const cny = v => (v == null ? '—' : (v >= 1e4 ? num(v / 1e4, 2) + ' 万亿元' : num(v, 0) + ' 亿元'));
+  const pctSpan = v => (v == null ? '—'
+    : `<span class="${v > 0 ? 'mc-up' : (v < 0 ? 'mc-down' : 'mc-flat')}">${v > 0 ? '+' : ''}${num(v, 1)}%</span>`);
+  const bal = cur.trade_balance_usd_k, balPrev = prev ? prev.trade_balance_usd_k : null;
+  const dm = (bal != null && balPrev != null) ? bal - balPrev : null;
+  const cards = [
+    kpiCard(`出口 · ${monthCn(cur.month)}`, usd(cur.export_usd_k),
+      `同比 ${pctSpan(cur.export_yoy)} ｜ 累计 ${pctSpan(cur.export_ytd_yoy)}`),
+    kpiCard(`进口 · ${monthCn(cur.month)}`, usd(cur.import_usd_k),
+      `同比 ${pctSpan(cur.import_yoy)} ｜ 累计 ${pctSpan(cur.import_ytd_yoy)}`),
+    kpiCard(`贸易顺差 · ${monthCn(cur.month)}`, usd(bal),
+      dm == null ? '顺差 = 出口 − 进口' : `较上月 ${dm > 0 ? '+' : ''}${num(dm / 1e5, 1)} 亿美元`),
+    kpiCard('累计顺差（年内）', usd((cur.export_ytd_usd_k != null && cur.import_ytd_usd_k != null)
+      ? cur.export_ytd_usd_k - cur.import_ytd_usd_k : null),
+      '海关口径 · 美元计价'),
+  ].join('');
+  const det = (t.detail || []).filter(x => x.month === cur.month);
+  const rows = det.map(x => `<tr><td class="d">${esc(TRADE_DIM[x.dimension] || x.dimension)}</td>
+      <td>${esc(x.item)}${TRADE_FLOW[x.flow] ? '（' + TRADE_FLOW[x.flow] + '）' : ''}</td>
+      <td class="d">${x.stat_type === 'ytd' ? '累计' : '单月'}</td>
+      <td class="r">${cny(x.value_cny_yi)}</td>
+      <td class="r">${pctSpan(x.value_yoy)}</td>
+      <td class="r">${x.qty == null ? '—' : num(x.qty, 1) + ' ' + esc(x.qty_unit || '') + (x.qty_yoy == null ? '' : '（' + (x.qty_yoy > 0 ? '+' : '') + num(x.qty_yoy, 1) + '%）')}</td></tr>`).join('');
+  const table = det.length ? `<table class="mc-table" style="margin-top:10px">
+      <thead><tr><th>维度</th><th>项目</th><th>口径</th><th>金额</th><th>同比</th><th>数量（同比）</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      <p class="mc-legend">分项为人民币计价（海关总署月度快讯）；「累计」= 年初至今，「单月」= 当月。
+        美元金额源数据为海关「千美元」口径，页面已换算为亿美元。
+        单月总量走海关美元口径（与市场常引的美元同比一致），两套口径不能直接相减；顺差 = 出口 − 进口。</p>`
+    : '<p class="empty-sm">该月暂无分项明细</p>';
+  return `<div class="mc-kpi-grid">${cards}</div>${table}`;
+}
+
 /* ---------- 未来日程 ---------- */
 function renderUpcoming(d) {
   const up = d.upcoming || [];
@@ -536,7 +584,8 @@ async function load() {
   if (!d.ok) { location.href = '/login'; return; }
   const asOf = d.as_of || {};
   document.getElementById('mc-asof').textContent =
-    `发布日历至 ${dateCn(asOf.cal)} ｜ 月度序列至 ${monthCn(asOf.ser)} ｜ 日频至 ${dateCn(asOf.dly)}`;
+    `发布日历至 ${dateCn(asOf.cal)} ｜ 月度序列至 ${monthCn(asOf.ser)} ｜ 日频至 ${dateCn(asOf.dly)}` +
+    (asOf.trd ? ` ｜ 进出口至 ${monthCn(asOf.trd)}` : '');
   document.getElementById('mc-body').innerHTML = `
     <div class="mc-panel mc-panel-regime"><h3>🧭 当前宏观定性 <span class="muted" style="font-size:12px">先看结论：短期＝框架现在处在哪一层（自动判定，变化才留档）；长期＝本轮通道的终点与终点位移（手工锚，随 SEP/FOMC 更新）</span></h3>
       ${renderRegime(d)}</div>
@@ -548,6 +597,8 @@ async function load() {
       ${renderNotes(d)}</div>
     <div class="mc-panel"><h3>本期体检 <span class="muted" style="font-size:12px">近 60 天已公布的核心指标：实际 vs 市场预期，再给绝对水平的参照（分位 / 去年同期 / 历年同期均值）</span></h3>
       ${renderCheckup(d)}</div>
+    <div class="mc-panel"><h3>进出口结构 <span class="muted" style="font-size:12px">海关口径｜单月总量看同比与顺差，分项看"贸易方式/重点商品"的结构变化</span></h3>
+      ${renderTrade(d)}</div>
     <div class="mc-panel"><h3>🏭 宏观 → 产业 传导 <span class="muted" style="font-size:12px">半接：只判定顺风/逆风，不落到个股买卖</span></h3>
       ${renderIndustry(d)}</div>
     <div class="mc-panel"><h3>货币与资金面</h3>${renderMoney(d)}</div>
@@ -559,7 +610,7 @@ async function load() {
     <div class="mc-panel"><h3>说明</h3>
       <p class="mc-note">
         <b>数据源</b>：tushare（eco_cal 发布日历 / sf_month 社融 / cn_m 货币 / cn_cpi / cn_ppi / cn_gdp / shibor / margin 两融 / moneyflow_hsgt 北向 /
-        us_tycr 美债收益率 / fx_daily 离岸人民币）+ <b>新浪财经全球期货日线</b>（布伦特、WTI —— tushare 侧无外盘原油权限，实测 index_global 只有股指、
+        us_tycr 美债收益率 / fx_daily 离岸人民币）+ <b>海关总署月度快讯</b>（进出口总量与分项，cn_trade_summary / cn_trade_detail）+ <b>新浪财经全球期货日线</b>（布伦特、WTI —— tushare 侧无外盘原油权限，实测 index_global 只有股指、
         fut_basic(IPE/NYMEX) 为空），经 stock-analytics 落库后由 <b>scripts/sync_macro.py</b> 每日同步到本站 D1。<br>
         <b>口径</b>：社融、信贷为按月发布的<b>单月增量</b>（如 2026-08 社融 1,660.0B = 1.66 万亿），不是存量；"预期"为发布前市场一致预期，
         两者之差即"预期差"。预期差的<b>方向</b>只说明数据比预期强或弱，不构成对指数或个股方向的判断。<br>
